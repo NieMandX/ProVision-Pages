@@ -22,6 +22,12 @@
   }
   function tool(name){view.setTool(name);marks.setTool(name);stage.dataset.tool=name;
     for(const b of all('[data-tool].icon-btn'))b.setAttribute('aria-pressed',String(b.dataset.tool===name));
+    const drawing=name==='draw',primary=el('nav-primary');
+    if(primary){
+      primary.textContent=drawing?'Провести отрезок':'Вращение';
+      el('nav-shift').textContent=drawing?'По осям поверхности':'Перемещение';
+      el('nav-wheel').textContent=drawing?'Толщина отрезка':'Масштаб';
+    }
   }
   all('button[data-tool]').forEach(b=>b.onclick=()=>tool(b.dataset.tool));
   all('[data-mode]').forEach(b=>b.onclick=()=>view.setMode(b.dataset.mode));
@@ -126,7 +132,7 @@
       const row=document.createElement('li');row.className='mark-item';row.dataset.item=item.id;row.tabIndex=-1;
       const dot=document.createElement('span');dot.className='ink-dot';dot.style.backgroundColor=item.color||'#626c78';
       const text=document.createElement('span');const title=document.createElement('span');
-      title.textContent=item.type==='comment'?item.text:item.type==='distance'?'Расстояние · '+fmt(item.value)+' м':item.type==='area'?'Площадь · '+fmt(item.value)+' м²':'Штрих на модели';
+      title.textContent=item.type==='comment'?item.text:item.type==='distance'?'Расстояние · '+fmt(item.value)+' м':item.type==='area'?'Площадь · '+fmt(item.value)+' м²':item.shape==='segment'?'Отрезок на модели':'Штрих на модели';
       const who=document.createElement('small');who.textContent=item.author?.name||'Локальный автор';text.append(title,who);row.append(dot,text);
       if(marks.own(item)){const b=document.createElement('button');b.title='Удалить пометку';b.setAttribute('aria-label',b.title);
         b.innerHTML='<svg class="ico" aria-hidden="true"><use href="#i-trash"/></svg>';b.onclick=()=>marks.remove(item.id);row.append(b);}

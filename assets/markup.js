@@ -11,6 +11,8 @@
   let records = [], undoStack = [], redoStack = [], points = [], active = null, down = null;
   let currentTool = 'orbit', color = '#ad4b33', width = 0.8, commentPoint = null, busy = false;
   let changeVersion = 0, overlayFrame = 0, draftStroke = null;
+  const widths = [.05,.15,.4,.8,1.6,3];
+  let axisLock = false, wheelRemainder = 0, lastWheelTime = -Infinity, lastWheelSign = 0;
   const palette = ['#ad4b33','#252c2b','#3978c1','#418664','#d19a2c'];
   const overlay = document.querySelector('#measurement-overlay');
   const bar = document.querySelector('#context-bar');
@@ -28,19 +30,17 @@
     const t=l2 ? Math.max(0,Math.min(1,dot/l2)) : 0;
     return Math.hypot(...a.map((v,i)=>v+t*vec[i]-p[i]));
   }
-  function addPathPoint(hit,xy) {
-    if (!active) return;
-    if (!hit) {active.cut=true;return;}
-    const p=packet(hit), prev=active.last;
-    if(prev && Math.hypot(xy.x-active.xy.x,xy.y-active.xy.y)<2) return;
-    const jump=prev?math.distance(prev.point,p.point):0;
-    const hop=prev?Math.hypot(xy.x-active.xy.x,xy.y-active.xy.y):0;
-    const worldPerPixel=view().worldSizeForPixels?.(p.point,1)||0.4;
-    const separate=active.cut||!prev||jump>Math.max(2.5*active.stroke.width,worldPerPixel*(hop*4+5));
-    if(separate)active.stroke.paths.push([]);
-    const last=active.stroke.paths.at(-1);
-    if(!prev || separate || jump>0.005)last.push(p);
-    active.xy=xy;active.last=p;active.cut=false;
+  function updateLine(pos,shift) {
+    active.pos=pos;active.shift=shift;
+    const ray=view().rayAt(pos.x,pos.y);
+    const end=window.RamenkiSurface.projectLine(active.plane,ray,{orthogonal:axisLock||shift});
+    draftStroke.paths=end?[[active.start,packet(end)]]:[];
+  }
+  function setWidth(value) {
+    width=value;
+    const select=bar.querySelector('#stroke-width');
+    if(select)select.value=String(width);
+    if(draftStroke){draftStroke.width=width;renderScene();}
   }
   function renderScene() {
     const engine=view();if(!engine?.getState().ready)return;
@@ -121,15 +121,23 @@
     points=[];renderScene();context();void command('add',item);
   }
   function pointClick(pos,hit){
-    if(!hit){tell('Выберите точку на поверхности модели.');return;}
-    const p=packet(hit);
     if(currentTool==='erase'){
       let best=null,dist=Infinity;
-      for(const item of records.filter(v=>v.type==='stroke'&&own(v)))for(const path of item.paths)for(let i=0;i<path.length;i++){
-        const d=segmentDist(p.point,path[Math.max(0,i-1)].point,path[i].point);if(d<dist&&d<=item.width+view().worldSizeForPixels(p.point,8)){best=item;dist=d;}
+      const ray=view().rayAt(pos.x,pos.y);
+      for(const item of records.filter(v=>v.type==='stroke'&&own(v))){
+        if(item.shape==='segment'&&ray){
+          const [a,b]=item.paths[0];
+          const d=pickLine(ray,hit,a.point,b.point,item.width);
+          if(d<dist){best=item;dist=d;}
+        }else if(hit)for(const path of item.paths)for(let i=0;i<path.length;i++){
+          const d=segmentDist(hit.point,path[Math.max(0,i-1)].point,path[i].point);
+          if(d<dist&&d<=item.width+view().worldSizeForPixels(hit.point,8)){best=item;dist=d;}
+        }
       }
-      if(best)void command('delete',best);else tell('Здесь нет вашего штриха.');return;
+      if(best)void command('delete',best);else tell('Здесь нет вашей линии.');return;
     }
+    if(!hit){tell('Выберите точку на поверхности модели.');return;}
+    const p=packet(hit);
     if(currentTool==='comment'){commentPoint=p;context();scheduleOverlay();bar.querySelector('textarea')?.focus();return;}
     if(currentTool==='area'&&points.length>=3){
       const first=projected(points[0].point);if(first&&Math.hypot(first.x-pos.x,first.y-pos.y)<10){finishArea();return;}
@@ -143,31 +151,78 @@
     }
     renderScene();context();
   }
+  // Pick a visible segment even where its construction plane extends beyond the model.
+  function pickLine(ray,hit,a,b,width){
+    const dot=(v,w)=>v.reduce((sum,x,i)=>sum+x*w[i],0);
+    const offset=a.map((x,i)=>x-ray.origin[i]),delta=b.map((x,i)=>x-a[i]);
+    const along=dot(delta,ray.direction);
+    const side=delta.map((x,i)=>x-along*ray.direction[i]);
+    const denominator=dot(side,side);
+    const t=denominator>1e-12?Math.max(0,Math.min(1,-dot(offset,side)/denominator)):(along<0?1:0);
+    const point=a.map((x,i)=>x+t*delta[i]);
+    const depth=dot(offset,ray.direction)+t*along;
+    if(depth<0||(hit&&depth>hit.distance+.08))return Infinity;
+    const gap=Math.hypot(...point.map((x,i)=>x-ray.origin[i]-depth*ray.direction[i]));
+    return gap<=width/2+view().worldSizeForPixels(point,8)?gap:Infinity;
+  }
   const xy=e=>{const r=canvas.getBoundingClientRect();return{x:e.clientX-r.left,y:e.clientY-r.top};};
   function hit(x){return view()?.hitTest(x.x,x.y);}
   const editTools=new Set(['draw','erase','measure','area','comment']);
   canvas.addEventListener('pointerdown',e=>{
-    if(!editTools.has(currentTool)||e.button!==0||!e.isPrimary||e.shiftKey||busy)return;
+    if(!e.isPrimary&&e.pointerType==='touch'&&down){cancelDrag();return;}
+    if(!editTools.has(currentTool)||e.button!==0||!e.isPrimary||(e.shiftKey&&currentTool!=='draw')||busy)return;
     if(online&&!window.ProVisionRoom?.named()){window.ProVisionRoom?.askName();return;}
     const pos=xy(e);down={pos,id:e.pointerId};
     if(currentTool==='draw'){
-      const h=hit(pos);if(!h){down=null;return;}
-      draftStroke={id:uid(),type:'stroke',color,width,paths:[]};
-      active={stroke:draftStroke,last:null,cut:false};addPathPoint(h,pos);renderScene();
+      const h=hit(pos),plane=h&&view().drawingPlane(h);if(!plane){down=null;return;}
+      active={plane,start:packet({point:plane.origin,normal:plane.normal,group:plane.group}),pos,shift:e.shiftKey};
+      draftStroke={id:uid(),type:'stroke',shape:'segment',color,width,paths:[[active.start]]};
+      renderScene();
     }
     canvas.setPointerCapture(e.pointerId);
   });
   canvas.addEventListener('pointermove',e=>{
     if(!down||e.pointerId!==down.id||!active)return;
-    const pos=xy(e);addPathPoint(hit(pos),pos);renderScene();
+    updateLine(xy(e),e.shiftKey);renderScene();
   });
   canvas.addEventListener('pointerup',e=>{
     if(!down||e.pointerId!==down.id)return;
     const pos=xy(e),start=down.pos;down=null;
-    if(active){addPathPoint(hit(pos),pos);const s=active.stroke;active=null;draftStroke=null;if(s.paths.length)void command('add',s);renderScene();}
+    if(active){
+      updateLine(pos,e.shiftKey);
+      const line=draftStroke,ends=line.paths[0];
+      active=null;draftStroke=null;
+      if(ends&&Math.hypot(pos.x-start.x,pos.y-start.y)>=2&&math.distance(ends[0].point,ends[1].point)>.005)void command('add',line);
+      renderScene();
+    }
     else if(Math.hypot(pos.x-start.x,pos.y-start.y)<8)pointClick(pos,hit(pos));
   });
-  canvas.addEventListener('pointercancel',()=>{active=null;draftStroke=null;down=null;renderScene();});
+  function cancelDrag(){active=null;draftStroke=null;down=null;renderScene();}
+  for(const event of ['pointercancel','lostpointercapture']){
+    canvas.addEventListener(event,e=>{if(e.pointerId===down?.id)cancelDrag();});
+  }
+  window.addEventListener('blur',()=>{if(down)cancelDrag();});
+  function updateShift(e){
+    if(!active||e.key!=='Shift')return;
+    const shift=e.getModifierState('Shift');
+    if(active.shift!==shift){updateLine(active.pos,shift);renderScene();}
+  }
+  window.addEventListener('keydown',updateShift);
+  window.addEventListener('keyup',updateShift);
+  canvas.addEventListener('wheel',e=>{
+    if(currentTool!=='draw')return;
+    e.preventDefault();
+    const delta=e.deltaY||(e.shiftKey?e.deltaX:0);
+    if(!delta)return;
+    const sign=Math.sign(delta);
+    const singleTick=e.timeStamp-lastWheelTime>180||lastWheelSign!==sign;
+    lastWheelTime=e.timeStamp;lastWheelSign=sign;
+    wheelRemainder+=Math.abs(delta)*(e.deltaMode===1?16:e.deltaMode===2?canvas.clientHeight:1);
+    if(!singleTick&&wheelRemainder<40)return;
+    wheelRemainder=0;
+    const index=Math.max(0,Math.min(widths.length-1,widths.indexOf(width)-sign));
+    if(width!==widths[index])setWidth(widths[index]);
+  },{passive:false});
   canvas.addEventListener('dblclick',e=>{if(currentTool==='area'&&points.length>=3){e.preventDefault();finishArea();}});
   function context(){
     if(currentTool==='comment'&&document.activeElement?.id==='comment-text'&&commentPoint){histButtons();return;}
@@ -175,12 +230,18 @@
     const text=(s)=>{const span=document.createElement('span');span.className='context-message';span.textContent=s;bar.append(span);};
     const btn=(label,fn,id)=>{const b=document.createElement('button');b.className='action';b.id=id||'';b.textContent=label;b.onclick=fn;bar.append(b);return b;};
     if(currentTool==='draw'){
-      const field=document.createElement('div');field.className='color-row';field.setAttribute('aria-label','Цвет штриха');
+      const field=document.createElement('div');field.className='color-row';field.setAttribute('aria-label','Цвет линии');
       palette.forEach((c,i)=>{const b=document.createElement('button');b.className='swatch';b.dataset.ink=c;b.style.setProperty('--color',c);b.title=['Терракотовый','Графитовый','Синий','Зелёный','Охра'][i];b.setAttribute('aria-label',b.title);b.setAttribute('aria-pressed',c===color);b.onclick=()=>{color=c;context();};field.append(b);});bar.append(field);
       const l=document.createElement('label');l.className='thin-label';l.textContent='Линия';
       const s=document.createElement('select');s.id='stroke-width';s.setAttribute('aria-label','Толщина линии в метрах');
-      [.05,.15,.4,.8,1.6,3].forEach(v=>s.append(new Option(fmt(v)+' м',v,false,v===width)));s.onchange=()=>{width=Number(s.value);};l.append(s);bar.append(l);
-    }else if(currentTool==='erase')text('Нажмите на свой штрих, чтобы удалить его.');
+      widths.forEach(v=>s.append(new Option(fmt(v)+' м',v,false,v===width)));s.title='Колесо вверх — толще, вниз — тоньше';s.onchange=()=>setWidth(Number(s.value));l.append(s);bar.append(l);
+      const lock=btn('По осям',()=>{
+        axisLock=!axisLock;showLock();
+        if(active){updateLine(active.pos,active.shift);renderScene();}
+      },'line-axes');
+      function showLock(){lock.className=axisLock?'action':'quiet';lock.setAttribute('aria-pressed',String(axisLock));}
+      lock.title='Привязка к осям исходной грани. Можно удерживать Shift';showLock();
+    }else if(currentTool==='erase')text('Нажмите на свою линию, чтобы удалить её.');
     else if(currentTool==='measure')text(points.length?'Укажите вторую точку':'Укажите первую точку рулетки');
     else if(currentTool==='area'){text(points.length?'Вершин: '+points.length:'Начните контур на поверхности');
       const b=btn('Замкнуть',finishArea,'finish-area');b.disabled=points.length<3;

@@ -285,6 +285,7 @@
     if(!surface)return null;const ray=rayAt(x,y);
     return ray?surface.intersect(ray.origin,ray.direction,(mesh,index)=>state.mode!=="model"||materials[meshes[index].mat].opacity>.025):null;
   }
+  function drawingPlane(hit){return surface?.drawingPlane(hit)??null;}
   function setStrokes(value) {
     strokeData=Array.isArray(value)?value:[];if((gl||modern)&&!lost)syncStrokes();requestRender();
   }
@@ -770,6 +771,7 @@
     canvas.style.touchAction="none";
     canvas.addEventListener("contextmenu",ev=>ev.preventDefault());
     canvas.addEventListener("wheel",ev=>{
+      if(state.tool==="draw")return;
       if(!cam||!cameraControl)return;ev.preventDefault();animation=null;
       const [x,y]=local(ev),multip=ev.deltaMode===1?16:ev.deltaMode===2?layoutHeight:1,dy=clamp(ev.deltaY*multip,-300,300);
       let anchored=null;
@@ -1026,6 +1028,6 @@
       draw(performance.now());emit("ready");
     }catch(err){console.error("Ramenki 3D",err);fail(err.message||String(err));}
   }
-  window.RamenkiViewer={getState,project,unproject,hitTest,setPreset,setMode,setTool,setGrid,setSelection,focus,zoomBy,setStrokes,setAreas,getMaterials,setMaterial,assignMaterial,restoreMaterials,getCamera,setCamera,setCameraControl,setProjection,setFov,setShift,setBackend,setQuality,setSky,worldSizeForPixels};
+  window.RamenkiViewer={getState,project,unproject,hitTest,rayAt,drawingPlane,setPreset,setMode,setTool,setGrid,setSelection,focus,zoomBy,setStrokes,setAreas,getMaterials,setMaterial,assignMaterial,restoreMaterials,getCamera,setCamera,setCameraControl,setProjection,setFov,setShift,setBackend,setQuality,setSky,worldSizeForPixels};
   if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",start,{once:true});else start();
 })();

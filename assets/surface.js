@@ -15,6 +15,90 @@
   function finite3(v) {
     return v && Number.isFinite(v[0]) && Number.isFinite(v[1]) && Number.isFinite(v[2]);
   }
+  const minus = (a, b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]];
+  const vertex = (positions, i) => [positions[i*3], positions[i*3+1], positions[i*3+2]];
+  function inPlane(vector, normal) {
+    const along=dot(vector,normal);
+    return vector.map((v,i)=>v-normal[i]*along);
+  }
+
+  // Older meshes without feature edges: weld UV/normal seams and discard edges shared
+  // by two coplanar triangles. A roof's triangulation must not become a drawing grid.
+  function perimeterEdges(mesh, signedDistance, eps) {
+    const p=mesh.positions, idx=mesh.indices, count=p.length/3;
+    const distances=new Float64Array(count), keys=new Array(count), boundary=new Map();
+    for(let i=0;i<count;i++)distances[i]=signedDistance(vertex(p,i));
+    function key(i) {
+      if(keys[i]===undefined)keys[i]=vertex(p,i).map(x=>Math.round(x/eps)).join(',');
+      return keys[i];
+    }
+    function visit(a,b) {
+      const ka=key(a),kb=key(b),pair=ka<kb?ka+'/'+kb:kb+'/'+ka;
+      if(boundary.has(pair))boundary.set(pair,null);else boundary.set(pair,[a,b]);
+    }
+    for(let j=0;j<idx.length;j+=3){
+      const a=idx[j],b=idx[j+1],c=idx[j+2];
+      if(Math.abs(distances[a])>eps||Math.abs(distances[b])>eps||Math.abs(distances[c])>eps)continue;
+      visit(a,b);visit(b,c);visit(c,a);
+    }
+    const edges=[];
+    for(const pair of boundary.values())if(pair)edges.push(pair[0],pair[1]);
+    return edges;
+  }
+
+  function gridAxis(mesh, origin, normal, localScale) {
+    const level=unit(cross([0,1,0],normal));
+    const reference=Math.abs(normal[1])<.985&&level?level:unit(inPlane([1,0,0],normal));
+    const second=cross(normal,reference), p=mesh.positions;
+    const eps=Math.max(1e-7,localScale*1e-6,Math.max(...origin.map(Math.abs))*5e-8);
+    const signedDistance=v=>dot(minus(v,origin),normal);
+    const edges=mesh.edges?.length?mesh.edges:perimeterEdges(mesh,signedDistance,eps);
+    // Vote modulo 90 degrees so both axes of a rectangular bay reinforce each other.
+    // Distance weights favour this roof or ramp over a disconnected face on the same level.
+    const bins=36, scores=new Float64Array(bins), strongest=new Float64Array(bins), representatives=new Array(bins);
+    const scale2=localScale*localScale;
+    for(let j=0;j<edges.length;j+=2){
+      const a=vertex(p,edges[j]),b=vertex(p,edges[j+1]);
+      if(Math.abs(signedDistance(a))>eps||Math.abs(signedDistance(b))>eps)continue;
+      const edge=inPlane(minus(b,a),normal), len2=dot(edge,edge);if(len2<=eps*eps)continue;
+      const delta=minus(origin,a), pos=Math.max(0,Math.min(1,dot(delta,edge)/len2));
+      const residual=delta.map((x,i)=>x-pos*edge[i]);
+      const weight=Math.min(Math.sqrt(len2),2*localScale)/Math.pow(1+dot(residual,residual)/scale2,2);
+      if(weight<=localScale*1e-7)continue;
+      const angle=Math.atan2(dot(edge,second),dot(edge,reference));
+      const bin=((Math.round(angle*bins/(Math.PI/2))%bins)+bins)%bins;
+      scores[bin]+=weight;
+      if(weight>strongest[bin]){strongest[bin]=weight;representatives[bin]=edge;}
+    }
+    let best=-1,bestScore=0;
+    for(let i=0;i<bins;i++){
+      if(!representatives[i])continue;
+      const score=scores[i]+.5*(scores[(i+1)%bins]+scores[(i+bins-1)%bins]);
+      if(score>bestScore){bestScore=score;best=i;}
+    }
+    if(best<0)return reference;
+    let chosen=unit(representatives[best]);
+    const perpendicular=cross(normal,chosen);
+    if(Math.abs(dot(perpendicular,reference))>Math.abs(dot(chosen,reference)))chosen=perpendicular;
+    return dot(chosen,reference)<0?chosen.map(x=>-x):chosen;
+  }
+
+  function projectLine(plane, ray, options={}) {
+    if(!plane||!finite3(plane.origin)||!finite3(plane.normal)||!finite3(plane.u)||!finite3(plane.v)||
+       !finite3(ray?.origin)||!finite3(ray.direction))return null;
+    const direction=unit(ray.direction);if(!direction)return null;
+    const denominator=dot(plane.normal,direction);
+    if(Math.abs(denominator)<1e-6)return null;
+    const t=dot(plane.normal,minus(plane.origin,ray.origin))/denominator;
+    if(!Number.isFinite(t)||t<0)return null;
+    const displacement=minus(ray.origin,plane.origin).map((v,i)=>v+t*direction[i]);
+    let x=dot(displacement,plane.u),y=dot(displacement,plane.v),axis=null;
+    if(options.orthogonal){
+      if(Math.abs(x)>=Math.abs(y)){axis='u';y=0;}else{axis='v';x=0;}
+    }
+    return {point:plane.origin.map((v,i)=>v+x*plane.u[i]+y*plane.v[i]),normal:[...plane.normal],group:plane.group,
+      mesh:plane.mesh,meshIndex:plane.meshIndex,triangle:plane.triangle,axis,uv:[x,y]};
+  }
 
   function buildIndex(mesh, box) {
     const count = mesh.indices.length / 3;
@@ -159,7 +243,21 @@
       }
       return hit;
     }
-    return { intersect };
+    function drawingPlane(hit) {
+      const mesh=entries[hit?.meshIndex]?.mesh;
+      if(!mesh||!finite3(hit.point)||!Number.isInteger(hit.triangle)||hit.triangle<0||hit.triangle*3+2>=mesh.indices.length)return null;
+      const start=hit.triangle*3,p=mesh.positions,idx=mesh.indices;
+      const a=vertex(p,idx[start]),b=vertex(p,idx[start+1]),c=vertex(p,idx[start+2]);
+      const ab=minus(b,a),ac=minus(c,a);
+      let normal=unit(cross(ab,ac));if(!normal)return null;
+      if(finite3(hit.normal)&&dot(normal,hit.normal)<0)normal=normal.map(x=>-x);
+      const origin=inPlane(minus(hit.point,a),normal).map((x,i)=>x+a[i]);
+      const localScale=Math.max(Math.hypot(...ab),Math.hypot(...ac),Math.hypot(...minus(b,c)),1e-6);
+      // Vertical walls always have a true level line and a vertical line, also on a rotated building.
+      const u=Math.abs(normal[1])<=.025?unit(cross([0,1,0],normal)):gridAxis(mesh,origin,normal,localScale);
+      return {origin,normal,u,v:cross(normal,u),group:mesh.group,mesh:mesh.name,meshIndex:hit.meshIndex,triangle:hit.triangle};
+    }
+    return {intersect,drawingPlane};
   }
 
   function strokeGeometry(stroke) {
@@ -204,5 +302,5 @@
     }
     return new Float32Array(vertices);
   }
-  window.RamenkiSurface = { create, strokeGeometry };
+  window.RamenkiSurface = {create,strokeGeometry,projectLine};
 })();
