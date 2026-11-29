@@ -3,9 +3,14 @@
 
   const GROUPS = ["tall", "short", "podium", "site"];
   const ROLES = { glass: 0, stone: 1, metal: 2, ground: 3, foliage: 4, wood: 5, paving: 6 };
+  const ramenkiHash="4568d3380db1d88df495d621df3dcae1904ceee9161e4a2c5551279652fdb901";
   const TAU = Math.PI * 2;
   const DEG = 180 / Math.PI;
   const BACK = [233 / 255, 234 / 255, 229 / 255];
+  const originalSun = [-.49,.84,.27];
+  const defaultSky = {enabled:true,azimuth:(Math.atan2(originalSun[0],originalSun[2])*DEG+360)%360,
+    elevation:Math.atan2(originalSun[1],Math.hypot(originalSun[0],originalSun[2]))*DEG,turbidity:3,albedo:.25};
+  let skySettings={...defaultSky}, daylight=null, skyDirty=true, skyTexture, skyTriangle, skyVersion;
   const tint = [0.77, 0.35, 0.22];
   const state = { ready: false, mode: "model", tool: "orbit", preset: "overview", selected: null, grid: false, projection: "orthographic", fov: 45, shift: 0 };
   const qualityOptions=["auto","low","medium","high"],backendOptions=["auto","webgpu","webgl"];
@@ -26,7 +31,7 @@
   let cam, frame, animation, orbitOverview = 0, referenceSpan = 1, maxSpan = 1;
   let gesture, dragDistance = 0, queued = 0, layoutWidth = 1, layoutHeight = 1, pixelRatio = 1;
   let towerBoxes=[], towerAxis=[1,0];
-  let lightMatrix, sunDir = [-0.49, 0.84, 0.27], sceneScale = 1, floorY = 0, shadowDirty = true;
+  let lightMatrix, sunDir = originalSun.slice(), sceneScale = 1, floorY = 0, shadowDirty = true;
   let strokeData = [], strokeBuffers = [], renderError = null;
   const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
   const add = (a,b) => a.map((v,i) => v+b[i]);
@@ -72,6 +77,7 @@
   }
   function setProjection(mode) {
     if(!projections.includes(mode)||!cameraControl)return false;
+    if(state.preset==="glazing"&&mode!==state.projection)state.preset="custom";
     animation=null;state.projection=mode;
     if(baseBounds)referenceSpan=chooseView("overview").span;
     if(cam&&state.preset!=="custom"){
@@ -88,6 +94,7 @@
   }
   function setShift(value) {
     if(!Number.isFinite(Number(value))||!cameraControl)return false;
+    if(state.preset==="glazing"&&clamp(Number(value),-1,1)!==state.shift)state.preset="custom";
     state.shift=clamp(Number(value),-1,1);refreshFrame();requestRender();return true;
   }
   function rayAt(x,y) {
@@ -170,7 +177,17 @@
     }
     return requested;
   }
+  function glazingPose(){
+    const t=clamp((layoutWidth/layoutHeight-.65)/.60,0,1);
+    return {yaw:38,pitch:7,zoom:1.5+1.6*t,target:[8+13*t,141+13*t,32-3*t],projection:"perspective",fov:45,shift:0};
+  }
+  function matchesGlazing(pose){
+    if(window.RAMENKI_MODEL?.metadata?.sourceSHA256!==ramenkiHash||state.projection!=="perspective"||Math.abs(state.fov-45)>.001||Math.abs(state.shift)>.0001)return false;
+    const p=glazingPose();
+    return Math.abs(((pose.yaw-p.yaw+540)%360)-180)<.01&&Math.abs(pose.pitch-p.pitch)<.01&&Math.abs(pose.zoom-p.zoom)<.001&&p.target.every((v,i)=>Math.abs(v-pose.target[i])<.01);
+  }
   function chooseView(name,group=null) {
+    if(name==="glazing"){const p=glazingPose();return {theta:p.yaw/DEG,phi:p.pitch/DEG,target:p.target,span:referenceSpan/p.zoom};}
     const selected=group && bounds.get(group);
     const b=valid(selected)?selected:baseBounds;
     let theta=orbitOverview,phi=.285;
@@ -186,7 +203,7 @@
     if(!cam)return;
     if(state.projection==="orthographic"){
       frame=orthoFrame(cam.target,cam.theta,cam.phi,cam.span,layoutWidth/layoutHeight,sceneScale*5.0+cam.span*2);
-      frame.m[13]+=state.shift;frame.perspective=false;
+      frame.m[13]+=state.shift;frame.perspective=false;frame.tan=Math.tan(Math.PI/8);frame.lens=state.shift;
     }else frame=perspectiveFrame(cam.target,cam.theta,cam.phi,cam.span,layoutWidth/layoutHeight);
   }
   function project(point) {
@@ -201,7 +218,38 @@
     const anchors={};
     if(frame)for(const [name,b] of bounds)if(valid(b)){const c=center(b);c[1]=b.max[1]+sceneScale*.012;anchors[name]=project(c);}
     return {...state,cameraControl,cameraSilent:silentCamera,metersPerPixel:cam?2*cam.span/layoutHeight:0,zoom:cam?referenceSpan/cam.span:1,azimuth:cam?((cam.theta*DEG)%360+360)%360:0,elevation:cam?cam.phi*DEG:0,
-      anchors, bounds:Object.fromEntries([...bounds].filter(([,b])=>valid(b))),error:renderError};
+      anchors, sky:{...skySettings},skyAvailable:!!window.ProVisionSky, bounds:Object.fromEntries([...bounds].filter(([,b])=>valid(b))),error:renderError};
+  }
+  const skyStorageKey=()=> "provision.sky:"+(window.ProVisionRuntime?.storageScope||location.pathname);
+  function normalizedSky(current,patch) {
+    const next={...current};
+    if(typeof patch.enabled==="boolean")next.enabled=patch.enabled;
+    const ranges={elevation:[0,90],turbidity:[1,10],albedo:[0,1]};
+    for(const [key,limits] of Object.entries(ranges))if(Number.isFinite(patch[key]))next[key]=clamp(patch[key],...limits);
+    if(Number.isFinite(patch.azimuth))next.azimuth=((patch.azimuth%360)+360)%360;
+    return next;
+  }
+  function setSky(patch){
+    if(!patch||typeof patch!=="object")return false;
+    const next=normalizedSky(skySettings,patch);
+    if(Object.keys(next).every(key=>next[key]===skySettings[key]))return true;
+    skySettings=next;skyDirty=true;
+    try{localStorage.setItem(skyStorageKey(),JSON.stringify(next));}catch{}
+    requestRender();return true;
+  }
+  function refreshDaylight(){
+    if(!skyDirty)return;
+    skyDirty=false;
+    const az=skySettings.azimuth/DEG,el=skySettings.elevation/DEG;
+    const size=state.qualityEffective==="low"?128:256;
+    daylight=skySettings.enabled&&window.ProVisionSky?window.ProVisionSky.texture({
+      sun:[Math.sin(az)*Math.cos(el),Math.sin(el),Math.cos(az)*Math.cos(el)],
+      turbidity:skySettings.turbidity,albedo:skySettings.albedo,width:size,height:size/2
+    }):null;
+    const nextSun=daylight?daylight.sun:unit(originalSun);
+    if(!lightMatrix||nextSun.some((v,i)=>Math.abs(v-sunDir[i])>1e-7)){
+      sunDir=nextSun.slice();makeLightMatrix();shadowDirty=true;
+    }
   }
   function emit(event){window.dispatchEvent(new CustomEvent("ramenki:"+event,{detail:getState()}));}
   function fail(message) {renderError=message;state.ready=false;window.dispatchEvent(new CustomEvent("ramenki:error",{detail:{message}}));}
@@ -212,6 +260,10 @@
     next.theta=a.theta+delta;animation={from:a,to:next,start:performance.now(),time:matchMedia("(prefers-reduced-motion: reduce)").matches?0:430};state.preset=preset;requestRender();
   }
   function setPreset(name) {
+    if(name==="glazing"){
+      if(!cam||!cameraControl||window.RAMENKI_MODEL?.metadata?.sourceSHA256!==ramenkiHash)return false;
+      state.selected=null;return setCamera(glazingPose());
+    }
     if(!["overview","reverse","front","top","fit"].includes(name)||!cam||!cameraControl)return;
     state.selected=null;animateCamera(chooseView(name),name);
   }
@@ -244,13 +296,35 @@
     varying vec3 world; varying vec3 normal; varying vec3 lightCoord; varying vec2 texUV;
     void main(){world=pos;normal=norm;texUV=uv;lightCoord=(lightVP*vec4(pos,1.0)).xyz*.5+.5;gl_Position=vp*vec4(pos,1.0);}
   `;
+  const skyShader = `
+    uniform sampler2D skyMap;
+    uniform vec3 skyForward,skyRight,skyUp,sun,sunColor;
+    uniform vec2 inverseViewport;
+    uniform float hasSky,sunIntensity,solarAA;
+    vec2 skyUV(vec3 ray){
+      return vec2(fract(.5+atan(ray.x,ray.z)*.159154943),acos(clamp(ray.y,-1.,1.))*.318309886);
+    }
+    vec3 screenRay(){
+      vec2 ndc=gl_FragCoord.xy*inverseViewport*2.-1.;
+      return normalize(skyForward+skyRight*ndc.x+skyUp*ndc.y);
+    }
+    vec3 skyRadiance(vec3 ray){
+      vec3 pano=texture2D(skyMap,skyUV(ray)).rgb;
+      float disk=(1.-smoothstep(.00445059-solarAA,.00445059+solarAA,length(ray-sun)))*sunIntensity*step(0.,ray.y);
+      return mix(pano,vec3(1.,.985,.94)*pow(max(sunColor,vec3(0.)),vec3(.454545)),disk);
+    }
+  `;
+  const skyVert=`precision highp float;attribute vec2 pos;void main(){gl_Position=vec4(pos,0.,1.);}`;
+  const skyFrag=`precision highp float;${skyShader}void main(){gl_FragColor=vec4(skyRadiance(screenRay()),1.);}`;
   const previewFrag = `
     precision highp float;
+    ${skyShader}
     varying vec3 world; varying vec3 normal; varying vec3 lightCoord; varying vec2 texUV;
-    uniform vec3 eyeAxis;uniform vec3 eyePosition;uniform float perspectiveCamera;uniform float eyeDistance; uniform vec3 sun; uniform vec3 base; uniform vec3 back; uniform vec3 ink;
+    uniform vec3 eyeAxis;uniform vec3 eyePosition;uniform float perspectiveCamera;uniform float eyeDistance; uniform vec3 base; uniform vec3 back; uniform vec3 ink;
     uniform float material; uniform float roughness; uniform float metalness; uniform float opacity; uniform float scaleY; uniform float baseY; uniform float mode; uniform float chosen; uniform float isFloor; uniform float grid;
     uniform float textured; uniform float cutoff; uniform float shadowReady; uniform float texel; uniform float worldPerPx;
     uniform vec3 footA; uniform vec3 footB; uniform vec3 boxCenterA;uniform vec3 boxCenterB;uniform vec3 halfA;uniform vec3 halfB;uniform vec2 boxAxis;uniform float owner; uniform sampler2D shadowMap; uniform sampler2D colorMap;
+    uniform sampler2D sceneProbe;uniform vec3 probeCenter;uniform float useProbe,groundY,lowQuality,coatedGlass;
     float unpackZ(vec2 p){return p.x+p.y/255.0;}
     float shadowAt(vec3 n){
       if(shadowReady<.5 || min(lightCoord.x,lightCoord.y)<.001 || max(lightCoord.x,lightCoord.y)>.999 || lightCoord.z>1.0)return 1.;
@@ -271,15 +345,28 @@
       vec3 f=f0+(vec3(1.)-f0)*pow(1.-max(dot(v,h),0.),5.);
       return min(vec3(.8),f*(d*vis/(4.*nv*max(nl,.001))))*nl;
     }
-    float otherTowerReflection(vec3 ray,vec3 center,vec3 extent) {
-      if(min(extent.x,extent.z)<=0.)return 0.;
+    float otherTowerDistance(vec3 ray,vec3 center,vec3 extent) {
+      if(min(extent.x,extent.z)<=0.)return -1.;
       vec3 d=vec3(dot(ray.xz,boxAxis),ray.y,dot(ray.xz,vec2(-boxAxis.y,boxAxis.x)));
       vec3 offset=world-center;vec3 org=vec3(dot(offset.xz,boxAxis),offset.y,dot(offset.xz,vec2(-boxAxis.y,boxAxis.x)));
       vec3 inv=1./(sign(d+vec3(.0000001))*max(abs(d),vec3(.00001)));
       vec3 l=(-extent-org)*inv,h=(extent-org)*inv,lo=min(l,h),hi=max(l,h);
       float entry=max(lo.x,max(lo.y,lo.z)),exitAt=min(hi.x,min(hi.y,hi.z));
-      if(exitAt<=max(entry,.015))return 0.;
-      return smoothstep(0.,max(scaleY*.017,.001),exitAt-max(entry,0.));
+      return exitAt>max(entry,.015)&&entry>.015?entry:-1.;
+    }
+    vec3 glassEnvironment(vec3 ray){
+      vec3 env=hasSky>.5?skyRadiance(ray):mix(vec3(.40,.43,.40),vec3(.64,.76,.83),smoothstep(-.43,.37,ray.y));
+      float towerHit=-1.;
+      if(owner<1.5)towerHit=owner<.5?otherTowerDistance(ray,boxCenterB,halfB):otherTowerDistance(ray,boxCenterA,halfA);
+      if(useProbe<.5){
+        if(towerHit>0.)env*=vec3(.66,.72,.78);
+        return env;
+      }
+      float t=towerHit;
+      if(ray.y<-.0001){float planeHit=(groundY-world.y)/ray.y;if(planeHit>.015&&(t<0.||planeHit<t))t=planeHit;}
+      if(t<=0.)return env;
+      vec4 hit=texture2D(sceneProbe,skyUV(normalize(world+ray*t-probeCenter)));
+      return env*(1.-hit.a)+hit.rgb;
     }
     void main(){
       vec4 imageColor=vec4(1.0);if(textured>.5){imageColor=texture2D(colorMap,texUV);if(imageColor.a<cutoff)discard;}
@@ -288,44 +375,50 @@
       float lit=clamp(dot(n,sun),0.,1.);float sh=shadowAt(n);
       if(isFloor>.5){
         float shade=(1.-sh)*.092+max(contact(footA),contact(footB))*.085;
-        vec3 c=back-vec3(shade)*vec3(1.03,.99,.91);
+        vec3 c=(hasSky>.5?skyRadiance(screenRay()):back)-vec3(shade)*vec3(1.03,.99,.91);
         if(grid>.5){float localPx=worldPerPx*(perspectiveCamera>.5?max(.006,dot(eyePosition-world,eyeAxis)/eyeDistance):1.);vec2 cells=abs(fract(world.xz/10.+.5)-.5)*10.;float line=1.-smoothstep(localPx*.20,localPx*1.10,min(cells.x,cells.y));
           vec2 big=abs(fract(world.xz/50.+.5)-.5)*50.;float major=1.-smoothstep(localPx*.28,localPx*1.20,min(big.x,big.y));float fade=1.-smoothstep(.7,2.5,localPx);c-=vec3((.058*line+.037*major)*fade);}
         gl_FragColor=vec4(c,1.);return;
       }
       if(mode>1.5){gl_FragColor=vec4(mix(vec3(.925,.929,.908),vec3(.79,.81,.79),(.35-.25*n.y)*(1.-.18*lit)),1.);return;}
-      float hemi=clamp(.5+.5*n.y,0.,1.);float soft=.73+.095*hemi+.225*lit*(.48+.52*sh)-.045*(1.-sh);
+      float hemi=clamp(.5+.5*n.y,0.,1.);float sunlight=hasSky>.5?sunIntensity:1.;
+      float soft=.73+.095*hemi+.225*lit*sunlight*(.48+.52*sh)-.045*(1.-sh);
       float rough=clamp(roughness,.045,.99);
       vec3 reflected=reflect(-eye,n);
       float skyHem=smoothstep(-.51,.40,reflected.y);
       vec3 surroundings=mix(vec3(.46,.464,.424),vec3(.67,.767,.815),skyHem);
       float broad=clamp(dot(reflected,normalize(vec3(.78,.12,-.54)))*.59+.46,0.,1.);
       surroundings*=.73+.32*broad;
+      if(hasSky>.5)surroundings=texture2D(skyMap,skyUV(reflected)).rgb;
       vec3 c;
+      float alpha=mode<.5?opacity*imageColor.a:1.;
       if(mode>.5){
         vec3 clay=mix(vec3(.82,.81,.775),vec3(.91,.90,.853),hemi*.6+.2);
         c=clay*soft+vec3(.018,.015,.009)*lit;
       }else if(material<.5){
-        vec3 r=reflect(-eye,n);float facing=abs(dot(eye,n));float fres=pow(1.-facing,3.);
-        float horizon=exp(-pow((r.y+.018)/.208,2.));
-        vec3 env=mix(vec3(.37,.413,.416),vec3(.62,.726,.79),smoothstep(-.42,.18,r.y));
-        env=mix(env,vec3(.38,.535,.652),smoothstep(.17,.88,r.y));env+=vec3(.12,.11,.083)*horizon;
-        float face=smoothstep(-.28,.90,dot(n,normalize(vec3(.46,.03,-.89))));
-        float vSky=clamp((world.y-baseY)/max(scaleY,1.),0.,1.);
-        // A soft reflected horizon and vertical studio sources remain continuous across the real pane geometry.
-        vec3 glass=mix(base*vec3(.31,.425,.52),base*vec3(1.17,1.21,1.23),.09+.49*face+.33*vSky);
-        glass+=vec3(-.012,.001,.019)*(1.-vSky);
-        float sheen=pow(max(dot(r,normalize(vec3(.60,.11,-.79))),0.),mix(15.,2.,rough));
-        vec3 optical=surroundings*(.69+.18*face+.16*vSky)+vec3(.055,.048,.038)*horizon;
-        float environment=clamp(.16+.32*fres+.38*metalness+.11*(1.-rough),.05,.94);
-        c=mix(glass,optical,environment)*(.90+.085*sh+.035*lit)+(.012+.084*(1.-rough))*sheen;
-        float nearReflection=owner<.5?otherTowerReflection(r,boxCenterB,halfB):(owner<1.5?otherTowerReflection(r,boxCenterA,halfA):0.);
-        float skyband=exp(-pow((vSky-(.52+.17*face))/.23,2.))*(.014+.015*face);
-        c+=vec3(skyband*.73,skyband*.90,skyband)+ggx(n,eye,sun,rough,vec3(.04))*.14*sh;
-        c=mix(c,c*vec3(.81,.855,.90),nearReflection*(1.-rough)*.78);
-        if(textured>.5)c+=(imageColor.rgb-vec3(.5))*vec3(.015,.019,.021);
-        c+=.004*sin(world.y/max(scaleY,.001)*18.+dot(world.xz,vec2(.019,.015)));
-
+        vec3 r=reflected;vec3 env=glassEnvironment(r);
+        if(rough>(lowQuality>.5?.28:.085)){
+          float spread=rough*rough*.48;
+          vec3 across=normalize(cross(r,abs(r.y)<.95?vec3(0.,1.,0.):vec3(1.,0.,0.)))*spread;
+          vec3 along=cross(r,across);
+          vec3 lateral=glassEnvironment(normalize(r+across))+glassEnvironment(normalize(r-across));
+          if(lowQuality>.5)env=.5*env+.25*lateral;
+          else env=.40*env+.15*(lateral+glassEnvironment(normalize(r+along))+glassEnvironment(normalize(r-along)));
+        }
+        // Solar-control coating is an appearance choice for the supplied curtain wall.
+        float f0=mix(.04,.07317073,coatedGlass);
+        float fres=f0+(1.-f0)*pow(1.-clamp(abs(dot(n,eye)),0.,1.),5.);
+        float doublePane=4.*fres/(1.+3.*fres);
+        float reflectedShare=clamp((doublePane+.10*metalness*(1.-doublePane))*(1.-.18*rough),0.,.985)*smoothstep(0.,.06,opacity);
+        float bodyShare=(1.-reflectedShare)*opacity,cover=reflectedShare+bodyShare;
+        vec3 body=base*vec3(.36,.46,.52)*(.84+.16*hemi);
+        if(textured>.5)body*=mix(vec3(1.),imageColor.rgb,.18);
+        if(coatedGlass>.5){
+          vec3 energy=pow(env,vec3(2.2))*reflectedShare+pow(body,vec3(2.2))*bodyShare;
+          c=pow(energy/max(cover,.00001),vec3(1./2.2));
+        }else c=(env*reflectedShare+body*bodyShare)/max(cover,.00001);
+        c+=ggx(n,eye,sun,rough,vec3(.04))*.20*sh*sunlight*sunColor;
+        alpha=cover*imageColor.a;
       }else{
         vec3 pigment=base;
         if(textured>.5)pigment=mix(pigment,imageColor.rgb,material>3.5&&material<4.5?.93:.70);
@@ -337,7 +430,8 @@
       }
       float rim=pow(1.-abs(dot(eye,n)),2.7);
       if(chosen>.5)c=mix(c,ink,.12+.18*rim);
-      gl_FragColor=vec4(clamp(c,0.,1.),mode<.5?opacity*imageColor.a:1.);
+      if(hasSky>.5&&!(mode<.5&&material<.5))c*=mix(vec3(1.),sunColor,.22*lit*sunlight);
+      gl_FragColor=vec4(clamp(c,0.,1.),alpha);
     }
   `;
   const solidVert = `precision highp float;attribute vec3 pos;attribute vec2 uv;uniform mat4 vp;varying vec2 texUV;void main(){texUV=uv;gl_Position=vp*vec4(pos,1.);}`;
@@ -438,11 +532,49 @@
     const sun=unit(sunDir);sunDir=sun;const theta=Math.atan2(sun[0],sun[2]),phi=Math.asin(sun[1]);
     // Extend the receiving ground to include the whole projected tower shadow.
     const shadowVolume=blankBounds();for(const a of corners(baseBounds)){
-      expand(shadowVolume,a);const travel=(a[1]-floorY)/sun[1];expand(shadowVolume,sub(a,mul(sun,travel)));
+      expand(shadowVolume,a);const travel=Math.min(sceneScale*5,(a[1]-floorY)/Math.max(sun[1],.001));expand(shadowVolume,sub(a,mul(sun,travel)));
     }
-    const st=center(shadowVolume),ax=basis(theta,phi);let sp=1;
-    for(const a of corners(shadowVolume)){const d=sub(a,st);sp=Math.max(sp,Math.abs(dot(d,ax.up)),Math.abs(dot(d,ax.right)));}
-    lightMatrix=orthoFrame(st,theta,phi,sp*1.04,1,sceneScale*2.5).m;
+    const st=center(shadowVolume),ax=basis(theta,phi);let sp=1,depth=sceneScale*2.5;
+    for(const a of corners(shadowVolume)){const d=sub(a,st);sp=Math.max(sp,Math.abs(dot(d,ax.up)),Math.abs(dot(d,ax.right)));depth=Math.max(depth,Math.abs(dot(d,ax.view))*1.04);}
+    lightMatrix=orthoFrame(st,theta,phi,sp*1.04,1,depth).m;
+  }
+  let reflections=null,probeTextures={};
+  function panoramaTexture(image,premultiply=false){
+    const texture=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,texture);
+    let pixels=image?.pixels||new Uint8Array(4);
+    if(image&&premultiply){
+      pixels=pixels.slice();for(let i=0;i<pixels.length;i+=4){const a=pixels[i+3]/255;for(let k=0;k<3;k++)pixels[i+k]=Math.round(pixels[i+k]*a);}
+    }
+    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,image?.width||1,image?.height||1,0,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
+    const pot=image&&!(image.width&(image.width-1))&&!(image.height&(image.height-1));
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,pot?gl.REPEAT:gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+    // The panorama crosses a repeating azimuth seam. Roughness is filtered in angular space.
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+    return texture;
+  }
+  function updateSkyTexture(){
+    const version=daylight?.version??null;
+    if(skyVersion===version&&skyTexture)return;
+    gl.activeTexture(gl.TEXTURE2);if(skyTexture)gl.deleteTexture(skyTexture);
+    skyTexture=panoramaTexture(daylight);skyVersion=version;
+  }
+  function skyUniforms(pg){
+    const u=pg.u,tan=frame.tan;
+    gl.activeTexture(gl.TEXTURE2);gl.bindTexture(gl.TEXTURE_2D,skyTexture);gl.uniform1i(u.skyMap,2);
+    if(u.hasSky)gl.uniform1f(u.hasSky,daylight?1:0);
+    gl.uniform3fv(u.skyForward,sub(mul(frame.view,-1),mul(frame.up,frame.lens*tan)));
+    gl.uniform3fv(u.skyRight,mul(frame.right,tan*frame.aspect));gl.uniform3fv(u.skyUp,mul(frame.up,tan));
+    gl.uniform2f(u.inverseViewport,1/canvas.width,1/canvas.height);
+    gl.uniform3fv(u.sun,sunDir);gl.uniform3fv(u.sunColor,daylight?.sunColor||[1,1,1]);
+    gl.uniform1f(u.sunIntensity,daylight?.intensity??1);
+    gl.uniform1f(u.solarAA,clamp(1.6*tan/canvas.height,.00002,.016));
+  }
+  function drawSky(){
+    const pg=programs.sky;gl.useProgram(pg.pr);skyUniforms(pg);
+    gl.disable(gl.DEPTH_TEST);gl.depthMask(false);attribute(pg.a.pos,skyTriangle,2);
+    gl.drawArrays(gl.TRIANGLES,0,3);gl.depthMask(true);gl.enable(gl.DEPTH_TEST);
   }
   function bindMaterial(pg,mat){
     gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,mat.tex);gl.uniform1i(pg.u.colorMap,1);
@@ -460,7 +592,11 @@
     const b=bounds.get(id);if(!valid(b))return [1e8,1e8,1];const c=center(b),d=dimensions(b);return [c[0],c[2],Math.max(d[0],d[2])*.85];
   }
   function setupGPU(){
-    generation++;programs={main:program(previewVert,previewFrag),depth:program(solidVert,depthFrag),line:program(solidVert,lineFrag)};
+    generation++;programs={main:program(previewVert,previewFrag),depth:program(solidVert,depthFrag),line:program(solidVert,lineFrag),sky:program(skyVert,skyFrag)};
+    skyTriangle=buffer(new Float32Array([-1,-1,3,-1,-1,3]));skyTexture=null;skyVersion=null;
+    gl.activeTexture(gl.TEXTURE3);probeTextures={none:panoramaTexture(null)};
+    if(reflections)for(const key of ["tall","short"])probeTextures[key]=panoramaTexture(reflections[key],true);
+    gl.activeTexture(gl.TEXTURE0);
     hasUint=webgl2||!!gl.getExtension("OES_element_index_uint");
     for(const mat of materials)makeTexture(mat);
     gpu.length=0;for(const mesh of meshes)gpu.push(upload(mesh));
@@ -479,18 +615,21 @@
         span:Math.exp((1-k)*Math.log(a.from.span)+k*Math.log(a.to.span)),target:a.from.target.map((v,i)=>v+(a.to.target[i]-v)*k)};
       if(t>=1)animation=null;
     }
-    refreshFrame();
+    refreshFrame();refreshDaylight();
     if(modern){
-      try{modern.draw({frame,canvas,state,light:lightMatrix,footA:floorGroup("tall"),footB:floorGroup("short"),boxes:towerBoxes,axis:towerAxis,sun:sunDir,
+      try{modern.draw({frame,canvas,state,light:lightMatrix,footA:floorGroup("tall"),footB:floorGroup("short"),boxes:towerBoxes,axis:towerAxis,sun:sunDir,sky:daylight,reflections,floorY,
         height:dimensions(baseBounds)[1],minY:baseBounds.min[1],background:BACK,worldPx:2*cam.span/layoutHeight,updateShadow:shadowDirty,
-        distance:m=>dot(center(bounds.get(m.group)),frame.view),marks:[...areaBuffers,...strokeBuffers]});}
+        distance:m=>dot(center(m.bounds||bounds.get(m.group)),frame.view),marks:[...areaBuffers,...strokeBuffers]});}
       catch(error){recoverWebGPU(error.message);return;}
       shadowDirty=false;emit("change");announceCamera();if(animation)requestRender();return;
     }
     if(shadowDirty){depthPass();shadowDirty=false;}
     gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.viewport(0,0,canvas.width,canvas.height);gl.clearColor(...BACK,1);
     gl.depthMask(true);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);gl.enable(gl.DEPTH_TEST);gl.disable(gl.BLEND);
-    gl.disable(gl.CULL_FACE);const pg=programs.main;gl.useProgram(pg.pr);
+    gl.disable(gl.CULL_FACE);updateSkyTexture();if(daylight)drawSky();
+    const pg=programs.main;gl.useProgram(pg.pr);skyUniforms(pg);
+    gl.uniform1f(pg.u.lowQuality,state.qualityEffective==="low"?1:0);
+    gl.uniform1f(pg.u.groundY,reflections?.groundY??floorY);gl.activeTexture(gl.TEXTURE3);gl.bindTexture(gl.TEXTURE_2D,probeTextures.none);gl.uniform1i(pg.u.sceneProbe,3);
     gl.uniform1f(pg.u.scaleY,dimensions(baseBounds)[1]);gl.uniform1f(pg.u.baseY,baseBounds.min[1]);
     gl.uniformMatrix4fv(pg.u.vp,false,frame.m);gl.uniformMatrix4fv(pg.u.lightVP,false,lightMatrix);
     gl.uniform3fv(pg.u.eyeAxis,frame.view);gl.uniform3fv(pg.u.eyePosition,frame.eye||cam.target);gl.uniform1f(pg.u.perspectiveCamera,frame.perspective?1:0);gl.uniform1f(pg.u.eyeDistance,frame.distance||1);gl.uniform3fv(pg.u.sun,sunDir);gl.uniform3fv(pg.u.back,BACK);gl.uniform3fv(pg.u.ink,tint);
@@ -507,14 +646,23 @@
     gl.uniform1f(pg.u.isFloor,0);
     const translucent=state.mode==="model"?gpu.filter(part=>{const mat=materials[part.src.mat];return mat.opacity<.995||mat.textureAlpha==="blend";}):[];
     const translucentSet=new Set(translucent);
-    const visibleParts=translucent.length?[...gpu.filter(part=>!translucentSet.has(part)),...translucent.sort((a,b)=>dot(sub(center(bounds.get(a.src.group)),center(bounds.get(b.src.group))),frame.view))]:gpu;
+    const visibleParts=translucent.length?[...gpu.filter(part=>!translucentSet.has(part)),...translucent.sort((a,b)=>dot(sub(center(a.src.bounds),center(b.src.bounds)),frame.view))]:gpu;
     for(const part of visibleParts){
       const mat=materials[part.src.mat];if(translucentSet.has(part)){gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);}
       bindMaterial(pg,mat);
       gl.uniform1f(pg.u.roughness,mat.roughness);gl.uniform1f(pg.u.metalness,mat.metalness);gl.uniform1f(pg.u.opacity,mat.opacity);
       gl.uniform1f(pg.u.owner,part.src.group==="tall"?0:part.src.group==="short"?1:2);
+      const probe=mat.roleName==="glass"&&reflections?.[part.src.group];
+      gl.activeTexture(gl.TEXTURE3);gl.bindTexture(gl.TEXTURE_2D,probe?probeTextures[part.src.group]:probeTextures.none);
+      gl.uniform1f(pg.u.useProbe,probe?1:0);gl.uniform3fv(pg.u.probeCenter,probe?probe.center:[0,0,0]);
       gl.uniform1f(pg.u.material,ROLES[mat.roleName]);gl.uniform3fv(pg.u.base,mat.color);
-      gl.uniform1f(pg.u.textured,mat.loaded?1:0);gl.uniform1f(pg.u.chosen,part.src.group===state.selected?1:0);issue(part,pg);
+      gl.uniform1f(pg.u.coatedGlass,mat.architecturalCoating?1:0);
+      gl.uniform1f(pg.u.textured,mat.loaded?1:0);gl.uniform1f(pg.u.chosen,part.src.group===state.selected?1:0);
+      if(translucentSet.has(part)&&mat.roleName==="glass"&&state.qualityEffective!=="low"){
+        // An FBX part can contain both sides of a tower. Composite the far panes first.
+        gl.enable(gl.CULL_FACE);gl.cullFace(gl.FRONT);issue(part,pg);
+        gl.cullFace(gl.BACK);issue(part,pg);gl.disable(gl.CULL_FACE);
+      }else issue(part,pg);
     }
     const lp=programs.line;gl.useProgram(lp.pr);gl.uniformMatrix4fv(lp.u.vp,false,frame.m);
     gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);
@@ -710,11 +858,13 @@
 
   function readScene(data) {
     if(!Array.isArray(data?.meshes)||!data.meshes.length)throw new Error("Файл геометрии сцены не прочитан.");
-    const sourceMaterials=new Map();
+    const sourceMaterials=new Map(),probes=window.ProVisionReflections;
+    if(probes?.tall&&probes.short&&probes.sourceHash&&probes.sourceHash===(data.metadata?.sourceSHA256||data.metadata?.sourceHash))reflections=probes;
     for(const mat of data.materials||[]){const roleName=mat.role==="terrain"?"ground":identify(mat);sourceMaterials.set(mat.id,materials.length);materials.push({...mat,roleName,color:parseHex(mat.color)});}
     if(!materials.length)materials.push({id:0,roleName:"stone",color:[.85,.85,.83]});
     for(const [i,mat] of materials.entries()){
       materialLookup.set(String(mat.id??i),i);
+      mat.architecturalCoating=data.metadata?.sourceSHA256===ramenkiHash&&mat.id===8&&mat.roleName==="glass";
       mat.roughness=clamp(Number(mat.roughness??({glass:.18,metal:.27,wood:.59,stone:.64,foliage:.77,ground:.83,paving:.75}[mat.roleName])),0,1);
       mat.metalness=clamp(Number(mat.metalness??(mat.roleName==="metal"?.80:mat.roleName==="glass"?.16:.02)),0,1);
       mat.opacity=clamp(Number(mat.opacity??1),0,1);
@@ -757,7 +907,8 @@
     if(pose.shift!=null&&Number.isFinite(Number(pose.shift)))state.shift=clamp(Number(pose.shift),-1,1);
     referenceSpan=chooseView("overview").span;
     animation=null;cam={theta:yaw/DEG,phi:clamp(pitch/DEG,.004,Math.PI/2-.0005),target:coords,span:clamp(referenceSpan/zoom,sceneScale*.012,maxSpan)};
-    state.preset="custom";silentCamera=!!options.silent;refreshFrame();requestRender();return true;
+    state.preset=matchesGlazing({yaw,pitch,zoom,target:coords})?"glazing":"custom";
+    silentCamera=!!options.silent;refreshFrame();requestRender();return true;
   }
   function setCameraControl(enabled) {
     cameraControl=!!enabled;if(!cameraControl){animation=null;gesture=null;pointerPositions.clear();canvas?.classList.remove("is-dragging");}
@@ -820,6 +971,7 @@
     const previous=state.qualityEffective;state.quality=value;state.qualityEffective=value==="auto"?autoQuality():value;
     try{localStorage.setItem("provision.render.quality",value);}catch{}
     if(previous!==state.qualityEffective){
+      skyDirty=true;
       if(modern)modern.setQuality(state.qualityEffective);
       if(gl&&shadow&&!lost){
         gl.deleteFramebuffer(shadow.fb);gl.deleteTexture(shadow.tex);gl.deleteRenderbuffer(shadow.dep);
@@ -844,6 +996,7 @@
       let resume=null;const query=new URL(location.href).searchParams;
       try{resume=JSON.parse(sessionStorage.getItem(renderSessionKey())||"null");sessionStorage.removeItem(renderSessionKey());}catch{}
       if(backendOptions.includes(query.get("renderBackend")))state.backendPreference=query.get("renderBackend");
+      try{const saved=JSON.parse(localStorage.getItem(skyStorageKey())||"null");if(saved)skySettings=normalizedSky(skySettings,saved);}catch{}
       readScene(window.RAMENKI_MODEL);resize();referenceSpan=chooseView("overview").span;cam=chooseView("overview");refreshFrame();
       if(resume?.pose)setCamera(resume.pose,{silent:true});
       state.backendReason=resume?.reason||(query.get("rendererRecovery")==="webgl"?"Восстановление рендера через WebGL.":"");
@@ -873,6 +1026,6 @@
       draw(performance.now());emit("ready");
     }catch(err){console.error("Ramenki 3D",err);fail(err.message||String(err));}
   }
-  window.RamenkiViewer={getState,project,unproject,hitTest,setPreset,setMode,setTool,setGrid,setSelection,focus,zoomBy,setStrokes,setAreas,getMaterials,setMaterial,assignMaterial,restoreMaterials,getCamera,setCamera,setCameraControl,setProjection,setFov,setShift,setBackend,setQuality,worldSizeForPixels};
+  window.RamenkiViewer={getState,project,unproject,hitTest,setPreset,setMode,setTool,setGrid,setSelection,focus,zoomBy,setStrokes,setAreas,getMaterials,setMaterial,assignMaterial,restoreMaterials,getCamera,setCamera,setCameraControl,setProjection,setFov,setShift,setBackend,setQuality,setSky,worldSizeForPixels};
   if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",start,{once:true});else start();
 })();

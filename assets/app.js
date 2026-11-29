@@ -34,6 +34,35 @@
   const qualityNames={low:'экономичное',medium:'среднее',high:'высокое'};
   rendererSelect.onchange=()=>view.setBackend(rendererSelect.value);
   qualitySelect.onchange=()=>view.setQuality(qualitySelect.value);
+  const skyEnabled=el('sky-enabled'), skyFields=el('sky-parameters');
+  const skyControls=[
+    ['sun-elevation','elevation','°'], ['sun-azimuth','azimuth','°'],
+    ['sky-turbidity','turbidity',''], ['ground-albedo','albedo','']
+  ];
+  function skyReadout(id,unit) {
+    const input=el(id), text=Number(input.value).toLocaleString('ru-RU')+unit;
+    el('value-'+id).value=text;
+    input.setAttribute('aria-valuetext',text);
+  }
+  function syncSky(settings) {
+    if(!settings)return;
+    skyEnabled.checked=settings.enabled;
+    skyFields.disabled=!settings.enabled;
+    for(const [id,key,unit] of skyControls){
+      const input=el(id);
+      if(document.activeElement!==input)input.value=settings[key];
+      skyReadout(id,unit);
+    }
+  }
+  if(skyEnabled&&typeof view.setSky==='function'){
+    skyEnabled.onchange=()=>{skyFields.disabled=!skyEnabled.checked;view.setSky({enabled:skyEnabled.checked});};
+    for(const [id,key,unit] of skyControls){
+      const input=el(id);
+      input.oninput=()=>skyReadout(id,unit);
+      input.onchange=()=>view.setSky({[key]:Number(input.value)});
+    }
+    syncSky(view.getState().sky);
+  }
   function graphics(s){
     rendererSelect.disabled=typeof view.setBackend!=='function';qualitySelect.disabled=typeof view.setQuality!=='function';
     rendererSelect.value=s.backendPreference||'auto';qualitySelect.value=s.quality||'auto';
@@ -44,8 +73,20 @@
     const message=s.backendReason||'';if(reason.textContent!==message)reason.textContent=message;reason.hidden=!message;
   }
   el('labels-toggle').onchange=()=>update(view.getState());
-  const presetNames=Object.fromEntries(all('[data-preset]').map(b=>[b.dataset.preset,b.textContent.trim()]));
   const presetMenu=el('preset-menu'),presetButton=el('preset-button');
+  const hasGlazingView=window.ProVisionReflections?.sourceHash && window.ProVisionReflections.sourceHash===window.RAMENKI_MODEL?.metadata?.sourceSHA256;
+  if(hasGlazingView){
+    const option=presetMenu.querySelector('[data-preset="front"]').cloneNode(true);
+    option.dataset.preset='glazing';
+    option.firstChild.textContent='Остекление башен';
+    option.setAttribute('aria-checked','false');
+    presetMenu.append(option);
+    if(new URLSearchParams(location.search).get('view')==='glazing'){
+      if(view.getState().ready)view.setPreset('glazing');
+      else addEventListener('ramenki:ready',()=>view.setPreset('glazing'),{once:true});
+    }
+  }
+  const presetNames=Object.fromEntries(all('[data-preset]').map(b=>[b.dataset.preset,b.textContent.trim()]));
   function menu(open){presetMenu.hidden=!open;presetButton.setAttribute('aria-expanded',String(open));}
   presetButton.onclick=()=>menu(presetMenu.hidden);
   all('[data-preset]').forEach(b=>b.onclick=()=>{view.setPreset(b.dataset.preset);menu(false);});

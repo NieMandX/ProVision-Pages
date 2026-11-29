@@ -3,6 +3,7 @@
   const script = document.currentScript;
   const config = script.dataset;
   const baseURL = new URL('../',script.src);
+  const release = new URL(script.src).searchParams.get('v');
   const isFile = location.protocol === 'file:';
   const isPages = /(^|\.)github\.io$/i.test(location.hostname);
   const online = /^https?:$/.test(location.protocol) && !isPages && config.mode !== 'static';
@@ -36,7 +37,9 @@
   function load(src) {
     return new Promise((resolve,reject) => {
       const script = document.createElement('script');
-      script.src = new URL(src,baseURL).href;
+      const url=new URL(src,baseURL);
+      if(release && src.startsWith('assets/') && src!=='assets/scene.js')url.searchParams.set('v',release);
+      script.src=url.href;
       script.onload = resolve;
       script.onerror = () => reject(new Error('Не удалось загрузить ' + src));
       document.head.append(script);
@@ -46,6 +49,13 @@
     if(!validId(bundle.id)||!validId(requested))throw new Error('Некорректная ссылка на проект.');
     if(!online&&requested!==bundle.id)throw new Error('В этой версии доступен проект «'+bundle.name+'».');
     await load(scene);
+    await load('assets/hosek-rgb-data.js');
+    const ramenkiHash='4568d3380db1d88df495d621df3dcae1904ceee9161e4a2c5551279652fdb901';
+    const lighting=[load('assets/sky.js')];
+    if(window.RAMENKI_MODEL?.metadata?.sourceSHA256===ramenkiHash){
+      lighting.push(load('assets/reflection-probes.js').catch(()=>{}));
+    }
+    await Promise.all(lighting);
     await Promise.all([load('assets/surface.js'), load('assets/measure-math.js'), load('assets/webgpu.js').catch(()=>{})]);
     for (const name of ['viewer','room','markup','inspector','app']) await load('assets/'+name+'.js');
     window.ProVisionRoom.start();

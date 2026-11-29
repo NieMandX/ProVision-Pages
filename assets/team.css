@@ -5,3 +5,9 @@
 @media(min-width:741px) and (max-width:840px){:root{--side:245px}.tabs{gap:9px}.tabs button[role=tab]{font-size:11px}}
 @media(max-width:740px){.inspector:not(.open){display:none}}
 .render-settings summary{cursor:pointer;font-weight:600;font-size:14px;display:list-item}.render-options{display:grid;grid-template-columns:auto 1fr;gap:9px 12px;align-items:center;margin-top:13px}.render-options label{font-size:12px;color:var(--muted)}.render-options select{min-width:0;width:100%;background:var(--paper);color:var(--ink);font:inherit;font-size:12px;padding:6px;border:1px solid var(--line);border-radius:5px}.render-options p{grid-column:1/-1;font-size:11px;color:var(--muted);margin:1px 0 0}.render-options select:focus-visible,.render-settings summary:focus-visible{outline:2px solid var(--rust);outline-offset:2px}
+.sky-options {margin-top:12px}
+.sky-options fieldset {display:grid;gap:5px;margin:8px 0 0;padding:0;border:0;min-width:0}
+.sky-options fieldset:disabled {opacity:.5}
+.sky-options fieldset label {display:flex;justify-content:space-between;gap:8px;font-size:12px}
+.sky-options output {color:var(--muted);font-variant-numeric:tabular-nums}
+.sky-options input[type=range] {width:100%;min-width:0;height:22px;margin:0 0 4px;accent-color:var(--rust)}
