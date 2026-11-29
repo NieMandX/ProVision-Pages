@@ -1,0 +1,45 @@
+Daylight sky and direct solar illumination
+
+Source: Charles University Computer Graphics Group, sample implementation 1.4a, 22 February 2013.
+https://cgg.mff.cuni.cz/projects/SkylightModelling/
+Official archive SHA-256: 743e81a7fcbed06408490a303dcf1315083d7988a11fc69608e66f6e5417f9de
+ArHosekSkyModelData_RGB.h SHA-256: ed5b2c94674ca2249aca289178de72821768e6b9f152a16835b944f80fe6a196
+ArHosekSkyModelData_Spectral.h SHA-256: 46459aefe7cfa14759495200b107a0db7ac0f8d5cec8792582123286ddf0cc09
+
+This source is published under the following 3-clause BSD license.
+
+Copyright (c) 2012 - 2013, Lukas Hosek and Alexander Wilkie
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without 
+modification, are permitted provided that the following conditions are met:
+
+    * Redistributions of source code must retain the above copyright
+      notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above copyright
+      notice, this list of conditions and the following disclaimer in the
+      documentation and/or other materials provided with the distribution.
+    * None of the names of the contributors may be used to endorse or promote 
+      products derived from this software without specific prior written 
+      permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS BE LIABLE FOR ANY
+DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+The native RGB sky tables are reproduced under the original license above. The daylight evaluator was adapted to JavaScript.
+
+Direct solar RGB array (solar in hosek-rgb-data.js)
+
+The spectral direct beam and limb-darkening fits from the same archive were integrated over the projected solar disc and wavelengths 360–720 nm at 1 nm intervals with CIE 1931 XYZ weights. Values are converted to linear sRGB and normalized to clear zenith sunlight. The derived solar array is licensed under Creative Commons Attribution-ShareAlike 4.0 International.
+https://creativecommons.org/licenses/by-sa/4.0/
+CIE 2019. Colour-matching functions of CIE 1931 standard colorimetric observer. International Commission on Illumination (CIE), Vienna, Austria. DOI: 10.25039/CIE.DS.xvudnb9b
+https://doi.org/10.25039/CIE.DS.xvudnb9b
+Original table SHA-256: fa663e3535a7e0763a745993a1f0a192eb0275ac46ad2d1befd7626841e713c1
