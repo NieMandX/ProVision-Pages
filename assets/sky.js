@@ -8,7 +8,7 @@
   const DEFAULT_SUN = [-0.49, 0.84, 0.27];
   const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
   const finiteOr = (x, other) => Number.isFinite(x) ? x : other;
-  let lastTexture = null;
+  let lastDome = null, lastTexture = null;
 
   function direction(v, isSun = false) {
     if (!v || ![v[0], v[1], v[2]].every(Number.isFinite)) v = DEFAULT_SUN;
@@ -122,7 +122,8 @@
     }
     const projectedDisc = Math.sin(0.255*PI/180) ** 2;
     const direct = 2308924.167307654 * projectedDisc * state.sun[1] * state.intensity;
-    return sky.map((total, c) => state.albedo * (total / (bands*around) + direct*state.sunColor[c]));
+    return {diffuse:sky.map(total=>state.albedo*total/(bands*around)),
+      direct:state.sunColor.map(channel=>state.albedo*direct*channel)};
   }
 
   // Fixed daylight exposure, per-channel Reinhard, then the standard sRGB OETF.
@@ -136,18 +137,11 @@
 
   // World Y up. u=.5 looks toward +Z, increasing u turns toward +X. Top row
   // faces the zenith. Ground plus a short horizon blend fill the lower half.
-  // The narrow solar disc is drawn separately by each renderer with pixel AA.
-  function texture(options = {}) {
-    const width = clamp(Math.round(finiteOr(options.width, 256)), 4, 1024);
-    const height = clamp(Math.round(finiteOr(options.height, 128)), 2, 512);
-    const sun = direction(options.sun, true);
-    const turbidity = clamp(finiteOr(options.turbidity, 3), 1, 10);
-    const albedo = clamp(finiteOr(options.albedo, 0.25), 0, 1);
-    const version = [width, height, ...sun, turbidity, albedo].join('/');
-    if (lastTexture && lastTexture.version === version) return lastTexture;
+  // Cache the unexposed sky so adjusting a light does not refit the atmosphere.
+  function buildDome(width,height,sun,turbidity,albedo) {
     const state = prepare({sun, turbidity, albedo});
-    const ground = groundRadiance(state);
-    const pixels = new Uint8Array(width*height*4);
+    const ground = groundRadiance(state), radiances=new Float32Array(width*height*3);
+    const groundWeights=new Float64Array(height);
     const azimuthDot = new Float64Array(width);
     const horizon = new Float64Array(width*3);
     const rgb = [0, 0, 0];
@@ -157,25 +151,51 @@
       evaluate(state.coefficients, 0, azimuthDot[x], rgb);
       horizon.set(rgb, x*3);
     }
-    const groundBytes = ground.map(displayByte);
     for (let y = 0; y < height; y++) {
       const theta = (y+0.5)/height*PI;
       const cosTheta = Math.cos(theta), sinTheta = Math.sin(theta);
       const fraction = clamp(-cosTheta / 0.12, 0, 1);
       const fade = fraction*fraction*(3 - 2*fraction);
+      groundWeights[y]=fade;
+      if(fade===1)continue;
       for (let x = 0; x < width; x++) {
-        const p = 4*(y*width + x);
-        if (fade === 1) {
-          pixels[p] = groundBytes[0]; pixels[p+1] = groundBytes[1]; pixels[p+2] = groundBytes[2];
-        } else {
-          if (cosTheta >= 0) evaluate(state.coefficients, cosTheta, cosTheta*sun[1] + sinTheta*azimuthDot[x], rgb);
-          else for (let c = 0; c < 3; c++) rgb[c] = horizon[3*x+c]*(1-fade) + ground[c]*fade;
-          for (let c = 0; c < 3; c++) pixels[p+c] = displayByte(rgb[c]);
-        }
-        pixels[p+3] = 255;
+        if(cosTheta>=0)evaluate(state.coefficients,cosTheta,cosTheta*sun[1]+sinTheta*azimuthDot[x],rgb);
+        else for(let c=0;c<3;c++)rgb[c]=horizon[3*x+c]*(1-fade);
+        radiances.set(rgb,3*(y*width+x));
       }
     }
-    lastTexture = {width, height, pixels, sun, sunColor: state.sunColor, intensity: state.intensity, version};
+    return {ground,radiances,groundWeights,sunColor:state.sunColor,intensity:state.intensity};
+  }
+
+  // Combine sky and direct ground illumination before tone mapping. The renderers
+  // draw the solar disc separately so a dark sky can still contain a bright sun.
+  function texture(options = {}) {
+    const width=clamp(Math.round(finiteOr(options.width,256)),4,1024);
+    const height=clamp(Math.round(finiteOr(options.height,128)),2,512);
+    const sun=direction(options.sun,true), turbidity=clamp(finiteOr(options.turbidity,3),1,10);
+    const albedo=clamp(finiteOr(options.albedo,.25),0,1);
+    const skyBrightness=clamp(finiteOr(options.skyBrightness,1),0,3);
+    const sunBrightness=clamp(finiteOr(options.sunBrightness,1),0,3);
+    const shape=[width,height,...sun,turbidity,albedo].join('/');
+    const version=[shape,skyBrightness,sunBrightness].join('/');
+    if(lastTexture?.version===version)return lastTexture;
+    if(lastDome?.shape!==shape)lastDome={shape,...buildDome(width,height,sun,turbidity,albedo)};
+    const {ground,radiances,groundWeights,sunColor,intensity}=lastDome;
+    const floor=ground.diffuse.map((value,c)=>value*skyBrightness+ground.direct[c]*sunBrightness);
+    const groundPixel=Uint8Array.from([...floor.map(displayByte),255]);
+    const pixels=new Uint8Array(width*height*4);
+    for(let y=0;y<height;y++){
+      const weight=groundWeights[y], rowStart=y*width;
+      if(weight===1){
+        for(let x=0;x<width;x++)pixels.set(groundPixel,(rowStart+x)*4);
+        continue;
+      }
+      for(let i=rowStart;i<rowStart+width;i++){
+        for(let c=0;c<3;c++)pixels[4*i+c]=displayByte(skyBrightness*radiances[3*i+c]+weight*floor[c]);
+        pixels[4*i+3]=255;
+      }
+    }
+    lastTexture={width,height,pixels,sun,sunColor,intensity,version};
     return lastTexture;
   }
 

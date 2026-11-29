@@ -7,7 +7,7 @@ struct Globals {
   back: vec4f, view: vec4f, footA: vec4f, footB: vec4f, towerA: vec4f,
   halfA: vec4f, towerB: vec4f, halfB: vec4f, axis: vec4f,
   cameraRight: vec4f, cameraUp: vec4f, skyView: vec4f, solar: vec4f,
-  probeA: vec4f, probeB: vec4f
+  probeA: vec4f, probeB: vec4f, gains: vec4f
 };
 struct Item { color: vec4f, props: vec4f, flags: vec4f, line: vec4f, optics: vec4f };
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -35,7 +35,8 @@ fn skyWithSun(dir:vec3f)->vec3f {
   let base=skyRadianceColor(dir);
   let radius=.00445059;let aa=clamp(1.6*g.cameraUp.w*g.skyView.w,.00002,.016);
   let disk=(1.-smoothstep(radius-aa,radius+aa,length(dir-g.sun.xyz)))*g.solar.w*step(0.,dir.y);
-  return mix(base,min(vec3f(1),pow(max(g.solar.rgb,vec3f(0)),vec3f(1./2.2))*vec3f(1,.985,.94)),disk);
+  let discColor=min(vec3f(1),pow(max(g.solar.rgb,vec3f(0)),vec3f(1./2.2))*vec3f(1,.985,.94));
+  return mix(base,discColor*max(1.,g.gains.y),disk*min(1.,g.gains.y));
 }
 fn backdrop(pixel:vec2f)->vec3f{return skyWithSun(skyDirection(pixel));}
 @vertex fn skyVert(@builtin(vertex_index) index:u32)->@builtin(position) vec4f {
@@ -84,7 +85,7 @@ fn reflectionEnvironment(p:vec3f,ray:vec3f,owner:f32)->vec3f {
   if(distance<=0.){return env;}
   let uv=sphereUV(normalize(p+ray*distance-probe.xyz));var subject:vec4f;
   if(tall){subject=textureSampleLevel(probeMapA,skySampler,uv,0.);}else{subject=textureSampleLevel(probeMapB,skySampler,uv,0.);}
-  return env*(1.-subject.a)+subject.rgb;
+  return env*(1.-subject.a)+subject.rgb*g.gains.z;
 }
 fn roughEnvironment(p:vec3f,r:vec3f,owner:f32,rough:f32)->vec3f {
   let central=reflectionEnvironment(p,r,owner);
@@ -107,24 +108,26 @@ fn ggx(n:vec3f,v:vec3f,l:vec3f,rough:f32,f0:vec3f)->vec3f {
   let n=normalize(select(-i.normal,i.normal,front));let v=select(g.eyeAxis.xyz,normalize(g.eye.xyz-i.world),g.eyeAxis.w>.5);
   let skyOn=g.skyView.y>.5;
   let sunPower=select(1.,g.solar.w,skyOn);
+  let skyGain=g.gains.x;let sunGain=g.gains.y;
   let sunlight=select(vec3f(1.),g.solar.rgb,skyOn);
   let lit=max(dot(n,g.sun.xyz),0.);let sh=shadows(i.shadow,n,item.flags.x);let rough=clamp(item.props.y,.045,.99);let metal=item.props.z;
   if(item.flags.x>.5){
-    let shade=(1.-sh)*.092+max(contact(i.world,g.footA),contact(i.world,g.footB))*.085;
+    let shade=(1.-sh)*.092*sunGain+max(contact(i.world,g.footA),contact(i.world,g.footB))*.085*skyGain;
     var col=g.back.rgb;if(skyOn){col=backdrop(i.position.xy);}col-=shade*vec3f(1.03,.99,.91);
     if(g.view.y>.5){let px=max(.001,g.view.x*select(1.,max(.008,dot(g.eye.xyz-i.world,g.eyeAxis.xyz)/g.view.w),g.eyeAxis.w>.5));
       let lines=abs(fract(i.world.xz/10.+.5)-.5)*10.;let big=abs(fract(i.world.xz/50.+.5)-.5)*50.;
       col-=(.058*(1.-smoothstep(px*.2,px*1.1,min(lines.x,lines.y)))+.037*(1.-smoothstep(px*.28,px*1.2,min(big.x,big.y))))*(1.-smoothstep(.7,2.5,px));}
     return vec4f(col,1);
   }
-  let mode=g.back.w;let hemi=clamp(.5+.5*n.y,0.,1.);let illumination=.73+.095*hemi+.225*lit*sunPower*(.48+.52*sh)-.045*(1.-sh);
+  let mode=g.back.w;let hemi=clamp(.5+.5*n.y,0.,1.);
+  let illumination=max(0.,(.73+.095*hemi)*skyGain+(.225*lit*sunPower*(.48+.52*sh)-.045*(1.-sh))*sunGain);
   if(mode>1.5){return vec4f(mix(vec3f(.925,.929,.908),vec3f(.79,.81,.79),(.35-.25*n.y)*(1.-.18*lit)),1);}
   var color=item.color.rgb;var coverage=item.color.a;let reflected=reflect(-v,n);let facing=abs(dot(n,v));let fres=pow(1.-facing,3.);
   var env=mix(vec3f(.46,.464,.424),vec3f(.67,.767,.815),smoothstep(-.51,.40,reflected.y))*(.73+.32*clamp(dot(reflected,normalize(vec3f(.78,.12,-.54)))*.59+.46,0.,1.));
   if(skyOn){env=mix(skyRadianceColor(reflected),skyRadianceColor(n),rough*.34);}
-  if(mode>.5){color=mix(vec3f(.82,.81,.775),vec3f(.91,.90,.853),hemi*.6+.2)*illumination+vec3f(.018,.015,.009)*lit;}
+  if(mode>.5){color=mix(vec3f(.82,.81,.775),vec3f(.91,.90,.853),hemi*.6+.2)*illumination+vec3f(.018,.015,.009)*lit*sunGain;}
   else if(item.props.x<.5){
-    var body=color*vec3f(.36,.46,.52)*(.84+.16*hemi);
+    var body=color*vec3f(.36,.46,.52)*(.84+.16*hemi)*g.gains.z;
     if(item.props.w>.5){body*=mix(vec3f(1),tex.rgb,.18);}
     let optical=roughEnvironment(i.world,reflected,item.flags.z,rough);
     // Four interfaces. The identified facade uses a coated approximation with 24% exterior reflectance at normal incidence.
@@ -137,13 +140,13 @@ fn ggx(n:vec3f,v:vec3f,l:vec3f,rough:f32,f0:vec3f)->vec3f {
       let linear=(reflectedWeight*pow(max(optical,vec3f(0)),vec3f(2.2))+transmittedWeight*pow(max(body,vec3f(0)),vec3f(2.2)))/max(.00001,coverage);
       color=pow(linear,vec3f(1./2.2));
     }else{color=(reflectedWeight*optical+transmittedWeight*body)/max(.00001,coverage);}
-    color+=ggx(n,v,g.sun.xyz,rough,vec3f(.04))*.20*sh*sunPower*sunlight;
+    color+=ggx(n,v,g.sun.xyz,rough,vec3f(.04))*.20*sh*sunPower*sunlight*sunGain;
   }else{
     if(item.props.w>.5){color=mix(color,tex.rgb,select(.70,.93,item.props.x==4.));}
     let pigment=color;color=mix(color*illumination,env*mix(vec3f(1.),pigment,.53),metal*(.34+.40*(1.-rough)));
-    color+=ggx(n,v,g.sun.xyz,rough,mix(vec3f(.04),pigment,metal))*(.34+.30*sh)*sunPower*sunlight+.015*fres*(1.-rough);
+    color+=ggx(n,v,g.sun.xyz,rough,mix(vec3f(.04),pigment,metal))*(.34+.30*sh)*sunPower*sunlight*sunGain+.015*fres*(1.-rough)*skyGain;
   }
-  if(skyOn&&(mode>.5||item.props.x>=.5)){color*=mix(vec3f(1),sunlight,.22*lit*sunPower);}
+  if(skyOn&&(mode>.5||item.props.x>=.5)){color*=mix(vec3f(1),sunlight,.22*lit*sunPower*sunGain);}
   if(item.flags.w>.5){color=mix(color,vec3f(.77,.35,.22),.12+.18*pow(1.-facing,2.7));}
   return vec4f(clamp(color,vec3f(0),vec3f(1)),select(coverage*tex.a,1.,mode>.5));
 }
@@ -180,7 +183,8 @@ fn ggx(n:vec3f,v:vec3f,l:vec3f,rough:f32,f0:vec3f)->vec3f {
     const scenePipelineLayout=device.createPipelineLayout({bindGroupLayouts:[globals,objectLayout,shadowLayoutGroup]});
     const simplePipelineLayout=device.createPipelineLayout({bindGroupLayouts:[globals,objectLayout]});
     const skyPipelineLayout=device.createPipelineLayout({bindGroupLayouts:[globals]});
-    const globalsBuffer=device.createBuffer({size:416,usage:U.UNIFORM|U.COPY_DST});
+    const uniforms=new Float32Array(108);
+    const globalsBuffer=device.createBuffer({size:uniforms.byteLength,usage:U.UNIFORM|U.COPY_DST});
     const sampler=device.createSampler({addressModeU:"repeat",addressModeV:"repeat",magFilter:"linear",minFilter:"linear",mipmapFilter:"linear"});
     const comparison=device.createSampler({compare:"less-equal",minFilter:"linear",magFilter:"linear"});
     const white=device.createTexture({size:[1,1],format:"rgba8unorm",usage:T.TEXTURE_BINDING|T.COPY_DST});
@@ -291,7 +295,10 @@ fn ggx(n:vec3f,v:vec3f,l:vec3f,rough:f32,f0:vec3f)->vec3f {
       return {vertex:makeBuffer(data,U.VERTEX),object,count:data.length/3};
     }
     function deleteMarkup(mark){mark.vertex.destroy();mark.object.uniform.destroy();}
-    const uniforms=new Float32Array(104);
+    function displayGain(multiplier) {
+      const value=Number.isFinite(multiplier)?Math.max(0,Math.min(3,multiplier)):1;
+      return Math.pow(value,1/2.2);
+    }
     function draw(params) {
       if(!valid||!context)return;
       const {frame,state,light,footA,footB,boxes,axis,canvas}=params;
@@ -304,6 +311,10 @@ fn ggx(n:vec3f,v:vec3f,l:vec3f,rough:f32,f0:vec3f)->vec3f {
       uniforms.set([...frame.right,tangent*frame.aspect],80);uniforms.set([...frame.up,tangent],84);
       uniforms.set([frame.perspective?frame.lens:state.shift,skyOn?1:0,1/canvas.width,1/canvas.height],88);
       uniforms.set([...(skyOn?params.sky.sunColor:[1,1,1]),skyOn?Math.max(0,Math.min(1,params.sky.intensity)):1],92);
+      const skyGain=skyOn?displayGain(params.skyBrightness):1,sunGain=skyOn?displayGain(params.sunBrightness):1;
+      // The LUT already contains the scaled diffuse sky and ground. Only its independent
+      // solar disc and the scene lighting need gains; static probes approximate the incident light.
+      uniforms.set([skyGain,sunGain,.8*skyGain+.2*sunGain,0],104);
       const refs=params.reflections;
       for(const [index,probe] of [refs?.tall,refs?.short].entries()){
         const active=probe?.center?.length===3&&uploadEnvironment(index+1,probe);uniforms[78+index]=active?1:0;

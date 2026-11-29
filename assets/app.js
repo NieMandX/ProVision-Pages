@@ -42,9 +42,10 @@
   qualitySelect.onchange=()=>view.setQuality(qualitySelect.value);
   const skyEnabled=el('sky-enabled'), skyFields=el('sky-parameters');
   const skyControls=[
+    ['sky-brightness','skyBrightness','%',100,true], ['sun-brightness','sunBrightness','%',100,true],
     ['sun-elevation','elevation','°'], ['sun-azimuth','azimuth','°'],
     ['sky-turbidity','turbidity',''], ['ground-albedo','albedo','']
-  ];
+  ].filter(([id])=>el(id));
   function skyReadout(id,unit) {
     const input=el(id), text=Number(input.value).toLocaleString('ru-RU')+unit;
     el('value-'+id).value=text;
@@ -54,18 +55,19 @@
     if(!settings)return;
     skyEnabled.checked=settings.enabled;
     skyFields.disabled=!settings.enabled;
-    for(const [id,key,unit] of skyControls){
+    for(const [id,key,unit,scale=1] of skyControls){
       const input=el(id);
-      if(document.activeElement!==input)input.value=settings[key];
+      if(document.activeElement!==input)input.value=Number.isFinite(settings[key])?settings[key]*scale:input.defaultValue;
       skyReadout(id,unit);
     }
   }
   if(skyEnabled&&typeof view.setSky==='function'){
     skyEnabled.onchange=()=>{skyFields.disabled=!skyEnabled.checked;view.setSky({enabled:skyEnabled.checked});};
-    for(const [id,key,unit] of skyControls){
+    for(const [id,key,unit,scale=1,live=false] of skyControls){
       const input=el(id);
-      input.oninput=()=>skyReadout(id,unit);
-      input.onchange=()=>view.setSky({[key]:Number(input.value)});
+      const apply=()=>view.setSky({[key]:Number(input.value)/scale});
+      input.oninput=()=>{skyReadout(id,unit);if(live)apply();};
+      input.onchange=apply;
     }
     syncSky(view.getState().sky);
   }

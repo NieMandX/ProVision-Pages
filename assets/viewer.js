@@ -9,8 +9,8 @@
   const BACK = [233 / 255, 234 / 255, 229 / 255];
   const originalSun = [-.49,.84,.27];
   const defaultSky = {enabled:true,azimuth:(Math.atan2(originalSun[0],originalSun[2])*DEG+360)%360,
-    elevation:Math.atan2(originalSun[1],Math.hypot(originalSun[0],originalSun[2]))*DEG,turbidity:3,albedo:.25};
-  let skySettings={...defaultSky}, daylight=null, skyDirty=true, skyTexture, skyTriangle, skyVersion;
+    elevation:Math.atan2(originalSun[1],Math.hypot(originalSun[0],originalSun[2]))*DEG,turbidity:3,albedo:.25,skyBrightness:1,sunBrightness:1};
+  let skySettings={...defaultSky}, daylight=null, skyDirty=true, skyTexture, skyTriangle, skyVersion, skyWidth=0, skyHeight=0;
   const tint = [0.77, 0.35, 0.22];
   const state = { ready: false, mode: "model", tool: "orbit", preset: "overview", selected: null, grid: false, projection: "orthographic", fov: 45, shift: 0 };
   const qualityOptions=["auto","low","medium","high"],backendOptions=["auto","webgpu","webgl"];
@@ -224,7 +224,7 @@
   function normalizedSky(current,patch) {
     const next={...current};
     if(typeof patch.enabled==="boolean")next.enabled=patch.enabled;
-    const ranges={elevation:[0,90],turbidity:[1,10],albedo:[0,1]};
+    const ranges={elevation:[0,90],turbidity:[1,10],albedo:[0,1],skyBrightness:[0,3],sunBrightness:[0,3]};
     for(const [key,limits] of Object.entries(ranges))if(Number.isFinite(patch[key]))next[key]=clamp(patch[key],...limits);
     if(Number.isFinite(patch.azimuth))next.azimuth=((patch.azimuth%360)+360)%360;
     return next;
@@ -244,7 +244,8 @@
     const size=state.qualityEffective==="low"?128:256;
     daylight=skySettings.enabled&&window.ProVisionSky?window.ProVisionSky.texture({
       sun:[Math.sin(az)*Math.cos(el),Math.sin(el),Math.cos(az)*Math.cos(el)],
-      turbidity:skySettings.turbidity,albedo:skySettings.albedo,width:size,height:size/2
+      turbidity:skySettings.turbidity,albedo:skySettings.albedo,width:size,height:size/2,
+      skyBrightness:skySettings.skyBrightness,sunBrightness:skySettings.sunBrightness
     }):null;
     const nextSun=daylight?daylight.sun:unit(originalSun);
     if(!lightMatrix||nextSun.some((v,i)=>Math.abs(v-sunDir[i])>1e-7)){
@@ -301,7 +302,7 @@
     uniform sampler2D skyMap;
     uniform vec3 skyForward,skyRight,skyUp,sun,sunColor;
     uniform vec2 inverseViewport;
-    uniform float hasSky,sunIntensity,solarAA;
+    uniform float hasSky,sunIntensity,solarAA,skyGain,sunGain;
     vec2 skyUV(vec3 ray){
       return vec2(fract(.5+atan(ray.x,ray.z)*.159154943),acos(clamp(ray.y,-1.,1.))*.318309886);
     }
@@ -312,7 +313,8 @@
     vec3 skyRadiance(vec3 ray){
       vec3 pano=texture2D(skyMap,skyUV(ray)).rgb;
       float disk=(1.-smoothstep(.00445059-solarAA,.00445059+solarAA,length(ray-sun)))*sunIntensity*step(0.,ray.y);
-      return mix(pano,vec3(1.,.985,.94)*pow(max(sunColor,vec3(0.)),vec3(.454545)),disk);
+      vec3 discColor=vec3(1.,.985,.94)*pow(max(sunColor,vec3(0.)),vec3(.454545));
+      return mix(pano,discColor*max(1.,sunGain),disk*min(1.,sunGain));
     }
   `;
   const skyVert=`precision highp float;attribute vec2 pos;void main(){gl_Position=vec4(pos,0.,1.);}`;
@@ -367,7 +369,7 @@
       if(ray.y<-.0001){float planeHit=(groundY-world.y)/ray.y;if(planeHit>.015&&(t<0.||planeHit<t))t=planeHit;}
       if(t<=0.)return env;
       vec4 hit=texture2D(sceneProbe,skyUV(normalize(world+ray*t-probeCenter)));
-      return env*(1.-hit.a)+hit.rgb;
+      return env*(1.-hit.a)+hit.rgb*(.8*skyGain+.2*sunGain);
     }
     void main(){
       vec4 imageColor=vec4(1.0);if(textured>.5){imageColor=texture2D(colorMap,texUV);if(imageColor.a<cutoff)discard;}
@@ -375,7 +377,7 @@
       vec3 n=normalize(normal);if(!gl_FrontFacing)n=-n;
       float lit=clamp(dot(n,sun),0.,1.);float sh=shadowAt(n);
       if(isFloor>.5){
-        float shade=(1.-sh)*.092+max(contact(footA),contact(footB))*.085;
+        float shade=(1.-sh)*.092*sunGain+max(contact(footA),contact(footB))*.085*skyGain;
         vec3 c=(hasSky>.5?skyRadiance(screenRay()):back)-vec3(shade)*vec3(1.03,.99,.91);
         if(grid>.5){float localPx=worldPerPx*(perspectiveCamera>.5?max(.006,dot(eyePosition-world,eyeAxis)/eyeDistance):1.);vec2 cells=abs(fract(world.xz/10.+.5)-.5)*10.;float line=1.-smoothstep(localPx*.20,localPx*1.10,min(cells.x,cells.y));
           vec2 big=abs(fract(world.xz/50.+.5)-.5)*50.;float major=1.-smoothstep(localPx*.28,localPx*1.20,min(big.x,big.y));float fade=1.-smoothstep(.7,2.5,localPx);c-=vec3((.058*line+.037*major)*fade);}
@@ -383,7 +385,7 @@
       }
       if(mode>1.5){gl_FragColor=vec4(mix(vec3(.925,.929,.908),vec3(.79,.81,.79),(.35-.25*n.y)*(1.-.18*lit)),1.);return;}
       float hemi=clamp(.5+.5*n.y,0.,1.);float sunlight=hasSky>.5?sunIntensity:1.;
-      float soft=.73+.095*hemi+.225*lit*sunlight*(.48+.52*sh)-.045*(1.-sh);
+      float soft=max(0.,(.73+.095*hemi)*skyGain+(.225*lit*sunlight*(.48+.52*sh)-.045*(1.-sh))*sunGain);
       float rough=clamp(roughness,.045,.99);
       vec3 reflected=reflect(-eye,n);
       float skyHem=smoothstep(-.51,.40,reflected.y);
@@ -395,7 +397,7 @@
       float alpha=mode<.5?opacity*imageColor.a:1.;
       if(mode>.5){
         vec3 clay=mix(vec3(.82,.81,.775),vec3(.91,.90,.853),hemi*.6+.2);
-        c=clay*soft+vec3(.018,.015,.009)*lit;
+        c=clay*soft+vec3(.018,.015,.009)*lit*sunGain;
       }else if(material<.5){
         vec3 r=reflected;vec3 env=glassEnvironment(r);
         if(rough>(lowQuality>.5?.28:.085)){
@@ -412,13 +414,13 @@
         float doublePane=4.*fres/(1.+3.*fres);
         float reflectedShare=clamp((doublePane+.10*metalness*(1.-doublePane))*(1.-.18*rough),0.,.985)*smoothstep(0.,.06,opacity);
         float bodyShare=(1.-reflectedShare)*opacity,cover=reflectedShare+bodyShare;
-        vec3 body=base*vec3(.36,.46,.52)*(.84+.16*hemi);
+        vec3 body=base*vec3(.36,.46,.52)*(.84+.16*hemi)*(.8*skyGain+.2*sunGain);
         if(textured>.5)body*=mix(vec3(1.),imageColor.rgb,.18);
         if(coatedGlass>.5){
           vec3 energy=pow(env,vec3(2.2))*reflectedShare+pow(body,vec3(2.2))*bodyShare;
           c=pow(energy/max(cover,.00001),vec3(1./2.2));
         }else c=(env*reflectedShare+body*bodyShare)/max(cover,.00001);
-        c+=ggx(n,eye,sun,rough,vec3(.04))*.20*sh*sunlight*sunColor;
+        c+=ggx(n,eye,sun,rough,vec3(.04))*.20*sh*sunlight*sunGain*sunColor;
         alpha=cover*imageColor.a;
       }else{
         vec3 pigment=base;
@@ -426,12 +428,12 @@
         c=pigment*soft;
         c=mix(c,surroundings*mix(vec3(1.),pigment,.53),metalness*(.34+.40*(1.-rough)));
         float grazing=pow(1.-abs(dot(n,eye)),3.);
-        c+=ggx(n,eye,sun,rough,mix(vec3(.04),pigment,metalness))*(.34+.30*sh)+vec3(.015)*grazing*(1.-rough);
-        if(material>1.5&&material<2.5){float glint=pow(max(dot(reflect(-sun,n),eye),0.),31.);c+=vec3(.13,.115,.092)*glint+.017*hemi;}
+        c+=ggx(n,eye,sun,rough,mix(vec3(.04),pigment,metalness))*(.34+.30*sh)*sunGain+vec3(.015)*grazing*(1.-rough)*skyGain;
+        if(material>1.5&&material<2.5){float glint=pow(max(dot(reflect(-sun,n),eye),0.),31.);c+=vec3(.13,.115,.092)*glint*sunGain+.017*hemi*skyGain;}
       }
       float rim=pow(1.-abs(dot(eye,n)),2.7);
       if(chosen>.5)c=mix(c,ink,.12+.18*rim);
-      if(hasSky>.5&&!(mode<.5&&material<.5))c*=mix(vec3(1.),sunColor,.22*lit*sunlight);
+      if(hasSky>.5&&!(mode<.5&&material<.5))c*=mix(vec3(1.),sunColor,.22*lit*sunlight*sunGain);
       gl_FragColor=vec4(clamp(c,0.,1.),alpha);
     }
   `;
@@ -558,8 +560,15 @@
   function updateSkyTexture(){
     const version=daylight?.version??null;
     if(skyVersion===version&&skyTexture)return;
-    gl.activeTexture(gl.TEXTURE2);if(skyTexture)gl.deleteTexture(skyTexture);
-    skyTexture=panoramaTexture(daylight);skyVersion=version;
+    gl.activeTexture(gl.TEXTURE2);
+    if(daylight&&skyTexture&&skyWidth===daylight.width&&skyHeight===daylight.height){
+      gl.bindTexture(gl.TEXTURE_2D,skyTexture);
+      gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,skyWidth,skyHeight,gl.RGBA,gl.UNSIGNED_BYTE,daylight.pixels);
+    }else{
+      if(skyTexture)gl.deleteTexture(skyTexture);
+      skyTexture=panoramaTexture(daylight);skyWidth=daylight?.width??1;skyHeight=daylight?.height??1;
+    }
+    skyVersion=version;
   }
   function skyUniforms(pg){
     const u=pg.u,tan=frame.tan;
@@ -570,6 +579,8 @@
     gl.uniform2f(u.inverseViewport,1/canvas.width,1/canvas.height);
     gl.uniform3fv(u.sun,sunDir);gl.uniform3fv(u.sunColor,daylight?.sunColor||[1,1,1]);
     gl.uniform1f(u.sunIntensity,daylight?.intensity??1);
+    if(u.skyGain)gl.uniform1f(u.skyGain,daylight?skySettings.skyBrightness**(1/2.2):1);
+    gl.uniform1f(u.sunGain,daylight?skySettings.sunBrightness**(1/2.2):1);
     gl.uniform1f(u.solarAA,clamp(1.6*tan/canvas.height,.00002,.016));
   }
   function drawSky(){
@@ -619,6 +630,7 @@
     refreshFrame();refreshDaylight();
     if(modern){
       try{modern.draw({frame,canvas,state,light:lightMatrix,footA:floorGroup("tall"),footB:floorGroup("short"),boxes:towerBoxes,axis:towerAxis,sun:sunDir,sky:daylight,reflections,floorY,
+        skyBrightness:daylight?skySettings.skyBrightness:1,sunBrightness:daylight?skySettings.sunBrightness:1,
         height:dimensions(baseBounds)[1],minY:baseBounds.min[1],background:BACK,worldPx:2*cam.span/layoutHeight,updateShadow:shadowDirty,
         distance:m=>dot(center(m.bounds||bounds.get(m.group)),frame.view),marks:[...areaBuffers,...strokeBuffers]});}
       catch(error){recoverWebGPU(error.message);return;}
