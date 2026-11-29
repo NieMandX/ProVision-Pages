@@ -1,0 +1,275 @@
+(() => {
+  "use strict";
+
+  const {online,storageScope,readLocal}=window.ProVisionRuntime;
+  const model = () => window.RAMENKI_MODEL;
+  const viewer = () => window.RamenkiViewer;
+  const room = () => window.ProVisionRoom;
+  const groupNames = {tall:"Высокая башня", short:"Низкая башня", podium:"Стилобат", site:"Участок"};
+  const projections = {orthographic:"Ортография", perspective:"Перспектива", "two-point":"Двухточечная перспектива"};
+  const own = (object,key) => Object.prototype.hasOwnProperty.call(object,key);
+  let materials = {}, assignments = {}, cameras = [], user = null, applied = "";
+  let ui = null, localKey = "", picking = false, pickPointer = null, savedListKey = "";
+  let deferredState = null;
+  const localAuthor = {id:"local",name:"На этом устройстве"};
+  function currentLocalAuthor() {
+    const name=room()?.user?.name?.trim();
+    return name?{id:localAuthor.id,name}:localAuthor;
+  }
+
+  function element(tag, cls, text) {
+    const el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (text != null) el.textContent = text;
+    return el;
+  }
+  function field(section, title, control) {
+    const label = element("label","pv-ins-field");
+    label.append(element("span","pv-ins-label",title), control);
+    section.append(label);
+    return label;
+  }
+  function section(panel, title) {
+    const block = element("section","side-section pv-ins-section");
+    block.append(element("h2","",title)); panel.append(block); return block;
+  }
+  function select(id, entries) {
+    const menu = element("select","pv-ins-select"); menu.id=id;
+    for (const [value,label] of entries) menu.add(new Option(label,String(value)));
+    return menu;
+  }
+  function button(id, label, cls="pv-ins-button") {
+    const b = element("button",cls,label); b.type="button"; b.id=id; return b;
+  }
+  function status(area, message) {
+    if (ui) ui[area+"Status"].textContent = message || "";
+  }
+  function statusField(section) {
+    const s=element("p","pv-ins-status"); s.setAttribute("role","status");section.append(s);return s;
+  }
+  function slider(parent,id,name,minimum,maximum,step,format) {
+    const block=element("div","pv-ins-slider"), header=element("div","pv-ins-row"), label=element("label","pv-ins-label",name);
+    const output=element("output","pv-ins-output"), input=element("input");
+    input.type="range"; input.id=id; input.min=String(minimum); input.max=String(maximum); input.step=String(step);
+    label.htmlFor=id; output.setAttribute("for",id);
+    header.append(label,output);block.append(header,input);parent.append(block);
+    const update = value => {
+      input.value=String(value);output.value=format(Number(input.value));
+      input.setAttribute("aria-valuetext",output.value);
+    };
+    input.addEventListener("input",()=>update(input.value));
+    return {input,update};
+  }
+  function toHex(color) {
+    return "#"+color.map(v=>Math.round(Math.max(0,Math.min(1,v))*255).toString(16).padStart(2,"0")).join("");
+  }
+  function snapshot() {return {materials,assignments,cameras};}
+  function store() { localStorage.setItem(localKey,JSON.stringify(snapshot())); }
+  function restore() {
+    const key=JSON.stringify([materials,assignments]);
+    if(key!==applied && viewer()?.getState()?.ready) {
+      viewer().restoreMaterials({overrides:materials,assignments});
+      applied=key; updateMaterial(); updateAssigned();
+    }
+  }
+  function accept(state) {
+    if (!state || typeof state!=="object") return;
+    if (!ui) {deferredState={...deferredState,...state};return;}
+    if(state.user) user=state.user;
+    if (own(state,"materials") && state.materials) materials=state.materials;
+    if (own(state,"assignments") && state.assignments) assignments=state.assignments;
+    if (Array.isArray(state.cameras)) cameras=state.cameras;
+    restore(); renderCameras();
+  }
+  function applyAction(data) {
+    const id=data.materialId;
+    if(data.kind==="material") materials={...materials,[id]:{...materials[id],...data.patch}};
+    if(data.kind==="assign") assignments={...assignments,[data.meshIndex]:id};
+    if(data.kind==="camera-save") {
+      const item={id:data.id,name:data.name,pose:data.pose,author:online?(user||room()?.user):currentLocalAuthor(),createdAt:Date.now()};
+      cameras=[...cameras.filter(c=>c.id!==item.id),item];
+    }
+    if(data.kind==="camera-delete") cameras=cameras.filter(c=>c.id!==data.id);
+    restore(); renderCameras();
+  }
+  async function commit(data, area, message) {
+    try {
+      if (!online) {
+        const before=snapshot();
+        applyAction(data);
+        try { store(); } catch(error) {accept(before);throw error;}
+      } else {
+        const service=room();
+        if (!service || !service.online || !service.action) throw new Error("Нет соединения с проектом.");
+        if (service.named && !service.named()) {
+          await service.askName?.();
+          if(!service.named()) throw new Error("Для сохранения укажите имя.");
+        }
+        const state=await service.action(data);
+        if (state === false) throw new Error("Изменение не сохранено.");
+        if(state && (own(state,"materials")||own(state,"cameras")||own(state,"assignments"))) accept(state);
+        else if(data.kind!=="camera-save"||!cameras.some(c=>c.id===data.id)) applyAction(data);
+      }
+      status(area,message);return true;
+    } catch (e) {
+      applied="";restore();status(area,e.message||"Изменение не сохранено.");return false;
+    }
+  }
+
+  function selectedMaterial() {return viewer().getMaterials().find(m=>String(m.id)===ui.material.value);}
+  function updateMaterial() {
+    if(!ui) return;
+    const m=selectedMaterial();if(!m) return;
+    const hex=toHex(m.color);
+    ui.color.value=hex;ui.hex.textContent=hex.toUpperCase();
+    ui.rough.update(Math.round(m.roughness*100));ui.metal.update(Math.round(m.metalness*100));
+    ui.opacity.update(Math.round(m.opacity*100));
+  }
+  function updateAssigned() {
+    if(!ui) return;
+    const index=Number(ui.mesh.value), mesh=model().meshes[index];
+    const id=assignments[index] ?? mesh?.material;
+    const name=viewer().getMaterials().find(m=>String(m.id)===String(id))?.name;
+    ui.assigned.textContent=name?"Назначен: "+name:"";
+  }
+  function setPicking(value) {
+    picking=value; pickPointer=null;
+    ui.pick.setAttribute("aria-pressed",String(value)); ui.canvas.classList.toggle("pv-ins-pick",value);
+    if(value) {viewer().setTool("orbit");status("mat","Щёлкните по поверхности объекта.");}
+    else status("mat","");
+  }
+  function configurePicking() {
+    const canvas=ui.canvas;
+    canvas.addEventListener("pointerdown",e=>{
+      if(!picking || e.button!==0 || !e.isPrimary) return;
+      e.preventDefault();e.stopImmediatePropagation();
+      pickPointer={id:e.pointerId,x:e.clientX,y:e.clientY};
+      try{canvas.setPointerCapture(e.pointerId);}catch(_){}
+    },true);
+    canvas.addEventListener("pointermove",e=>{
+      if(picking && pickPointer?.id===e.pointerId)e.stopImmediatePropagation();
+    },true);
+    canvas.addEventListener("pointerup",e=>{
+      if(!picking||pickPointer?.id!==e.pointerId)return;
+      e.preventDefault();e.stopImmediatePropagation();
+      const start=pickPointer;pickPointer=null;
+      if(Math.hypot(e.clientX-start.x,e.clientY-start.y)>9)return;
+      const rect=canvas.getBoundingClientRect(), hit=viewer().hitTest(e.clientX-rect.left,e.clientY-rect.top);
+      if(!hit||hit.meshIndex==null){status("mat","Здесь нет поверхности объекта.");return;}
+      ui.mesh.value=String(hit.meshIndex);updateAssigned();setPicking(false);
+      status("mat","Выбран объект «"+(model().meshes[hit.meshIndex]?.name||String(hit.meshIndex+1))+"».");
+    },true);
+    canvas.addEventListener("pointercancel",()=>{pickPointer=null;},true);
+    document.addEventListener("keydown",e=>{if(picking&&e.key==="Escape"){setPicking(false);e.preventDefault();}});
+    new MutationObserver(()=>{if(ui.pbrPanel.hidden && picking)setPicking(false);}).observe(ui.pbrPanel,{attributes:true,attributeFilter:["hidden"]});
+  }
+  function renderCameras() {
+    if(!ui)return;
+    const author=online?(user?.id??room()?.user?.id):localAuthor.id;
+    const key=JSON.stringify([author,cameras,viewer().getState().cameraControl]);
+    if(key===savedListKey)return;
+    savedListKey=key;ui.saved.replaceChildren();
+    if(!cameras.length){ui.saved.append(element("p","pv-ins-empty","Сохранённых видов пока нет."));return;}
+    for (const c of cameras) {
+      const row=element("div","pv-ins-camrow"), apply=element("button","pv-ins-view"), title=element("strong","",c.name);
+      apply.type="button";apply.append(title,element("small","",[projections[c.pose?.projection]||"Вид",c.author?.name].filter(Boolean).join(" · ")));
+      apply.title="Открыть вид «"+c.name+"»";
+      apply.disabled=viewer().getState().cameraControl===false;
+      apply.addEventListener("click",()=>{if(viewer().getState().cameraControl!==false){viewer().setCamera(c.pose);syncCamera();status("cam","Открыт вид «"+c.name+"».");}});
+      row.append(apply);
+      if(author && c.author?.id===author) {
+        const remove=element("button","pv-ins-remove");remove.type="button";
+        remove.setAttribute("aria-label","Удалить вид «"+c.name+"»");remove.title=remove.getAttribute("aria-label");
+        remove.innerHTML='<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 7h16M9 7V4h6v3m-9 0 1 13h10l1-13M10 10v7m4-7v7"/></svg>';
+        remove.addEventListener("click",()=>commit({kind:"camera-delete",id:c.id},"cam","Вид удалён."));
+        row.append(remove);
+      }
+      ui.saved.append(row);
+    }
+  }
+  function syncCamera() {
+    if(!ui)return;
+    const state=viewer().getState(),locked=state.cameraControl===false;
+    ui.projection.value=state.projection;ui.projection.disabled=locked;
+    ui.fov.update(state.fov);ui.fov.input.disabled=locked||state.projection==="orthographic";
+    ui.shift.update(Math.round(state.shift*100));ui.shift.input.disabled=locked;
+    renderCameras();
+  }
+  function connectMaterial(el, property, read) {
+    const preview=()=>{
+      const mat=selectedMaterial();if(!mat)return;
+      const value=read();viewer().setMaterial(mat.id,{[property]:value});
+      if(property==="color") ui.hex.textContent=value.toUpperCase();
+    };
+    el.addEventListener("input",preview);
+    el.addEventListener("change",()=>{
+      const mat=selectedMaterial();if(mat)commit({kind:"material",materialId:mat.id,patch:{[property]:read()}},"mat","Параметры материала сохранены.");
+    });
+  }
+
+  function init() {
+    if(ui || !viewer()?.getState()?.ready) return;
+    const pbrPanel=document.getElementById("pbr-panel"),cameraPanel=document.getElementById("camera-panel"),canvas=document.getElementById("model-canvas");
+    if(!pbrPanel||!cameraPanel||!canvas)return;
+    const scene=model(), catalog=viewer().getMaterials(), keyMeta=scene.metadata||{};
+    const modelKey=JSON.stringify([keyMeta.sourceHash||keyMeta.sourceFile||"",scene.bounds,catalog.map(m=>m.name),scene.meshes.length]);
+    localKey="provision:inspector:v2:"+storageScope+":"+modelKey;
+    const oldFileKey="provision:inspector:v1:"+location.pathname+":"+modelKey;
+    const style=section(pbrPanel,"Свойства материала");
+    const material=select("pv-material",catalog.map(m=>[m.id,m.name]));
+    const glass=catalog.find(m=>m.role==="glass");
+    if(glass)material.value=String(glass.id);
+    field(style,"Материал",material);
+    const color=element("input");color.type="color";color.id="pv-color";color.setAttribute("aria-label","Базовый цвет");
+    const hex=element("span","pv-ins-hex"), chip=element("div","pv-ins-swatch");
+    const colorLabel=element("label","pv-ins-label","Базовый цвет");colorLabel.htmlFor=color.id;
+    chip.append(color,hex);const colorRow=element("div","pv-ins-row pv-ins-color");colorRow.append(colorLabel,chip);style.append(colorRow);
+    const percentage=v=>v+" %";
+    const rough=slider(style,"pv-rough","Шероховатость",0,100,1,percentage);
+    const metal=slider(style,"pv-metal","Металличность",0,100,1,percentage);
+    const opacity=slider(style,"pv-opacity","Непрозрачность",0,100,1,percentage);
+    const objects=section(pbrPanel,"Назначение");
+    const mesh=select("pv-mesh",scene.meshes.map((m,i)=>[i,(m.name||"Объект")+" · "+(groupNames[m.group]||m.group||"Сцена")+" · "+(i+1)]));
+    field(objects,"Объект",mesh);const assigned=element("p","pv-ins-assigned");objects.append(assigned);
+    const pick=button("pv-pick","Указать в сцене");pick.setAttribute("aria-pressed","false");
+    const assign=button("pv-assign","Назначить материал","pv-ins-button pv-ins-primary");
+    const actions=element("div","pv-ins-actions");actions.append(pick,assign);objects.append(actions);
+    const matStatus=statusField(objects);
+    const optics=section(cameraPanel,"Оптика");
+    const projection=select("pv-projection",Object.entries(projections));field(optics,"Проекция",projection);
+    const fov=slider(optics,"pv-fov","Угол обзора",20,90,1,v=>v+"°");
+    const shift=slider(optics,"pv-shift","Вертикальный сдвиг",-100,100,1,v=>(v>0?"+":"")+v+" %");
+    const library=section(cameraPanel,"Сохранённые виды"), form=element("form","pv-ins-save");
+    const name=element("input","pv-ins-name");name.id="pv-camera-name";name.type="text";name.placeholder="Например, северный фасад";name.maxLength=120;name.required=true;
+    field(form,"Название вида",name);const save=button("pv-save","Сохранить текущий вид","pv-ins-button pv-ins-primary");save.type="submit";
+    form.append(save);library.append(form);const camStatus=statusField(library),saved=element("div","pv-ins-saved");library.append(saved);
+    ui={pbrPanel,cameraPanel,canvas,material,color,hex,rough,metal,opacity,mesh,assigned,pick,assign,matStatus,projection,fov,shift,camStatus,saved,name};
+    material.addEventListener("change",()=>{updateMaterial();status("mat","");});
+    connectMaterial(color,"color",()=>color.value);connectMaterial(rough.input,"roughness",()=>Number(rough.input.value)/100);connectMaterial(metal.input,"metalness",()=>Number(metal.input.value)/100);
+    connectMaterial(opacity.input,"opacity",()=>Number(opacity.input.value)/100);
+    mesh.addEventListener("change",updateAssigned);pick.addEventListener("click",()=>setPicking(!picking));configurePicking();
+    assign.addEventListener("click",()=>{const mat=selectedMaterial();if(mat)commit({kind:"assign",meshIndex:Number(mesh.value),materialId:mat.id},"mat","Материал назначен.");});
+    projection.addEventListener("change",()=>{viewer().setProjection(projection.value);syncCamera();});
+    fov.input.addEventListener("input",()=>viewer().setFov(Number(fov.input.value)));
+    shift.input.addEventListener("input",()=>viewer().setShift(Number(shift.input.value)/100));
+    form.addEventListener("submit",async e=>{
+      e.preventDefault();const title=name.value.trim();
+      if(!title){name.setCustomValidity("Введите название вида.");name.reportValidity();return;}
+      const pose=viewer().getCamera();if(!pose)return;
+      save.disabled=true;
+      const id=globalThis.crypto?.randomUUID?.()||"view-"+Date.now().toString(36)+Math.random().toString(36).slice(2,10);
+      if(await commit({kind:"camera-save",id,name:title,pose},"cam","Вид сохранён."))name.value="";
+      save.disabled=false;
+    });
+    name.addEventListener("input",()=>name.setCustomValidity(""));
+    if(!online) {
+      try{const data=JSON.parse(readLocal(localKey,oldFileKey)||"null");if(data)accept(data);}catch(_){status("mat","Не удалось открыть сохранённые настройки.");}
+      window.addEventListener("storage",e=>{if(e.key===localKey && e.newValue)try{accept(JSON.parse(e.newValue));}catch(_){}});
+    }else if(deferredState)accept(deferredState);
+    deferredState=null;restore();updateMaterial();updateAssigned();syncCamera();
+  }
+  window.addEventListener("provision:state",e=>{if(online)accept(e.detail);});
+  window.addEventListener("ramenki:ready",init);
+  window.addEventListener("ramenki:change",syncCamera);
+  if(document.readyState==="loading") document.addEventListener("DOMContentLoaded",init,{once:true});else init();
+})();

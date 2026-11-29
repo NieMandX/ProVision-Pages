@@ -1,0 +1,59 @@
+(() => {
+  'use strict';
+  const script = document.currentScript;
+  const config = script.dataset;
+  const baseURL = new URL('../',script.src);
+  const isFile = location.protocol === 'file:';
+  const isPages = /(^|\.)github\.io$/i.test(location.hostname);
+  const online = /^https?:$/.test(location.protocol) && !isPages && config.mode !== 'static';
+  const validId = id => /^[a-z0-9_-]{1,70}$/.test(id);
+  const bundle = {id:config.project||'ramenki',name:config.projectName||'Раменки',sourceFile:config.sourceFile||'model.fbx'};
+  const requested = new URLSearchParams(location.search).get('p') || bundle.id;
+  const id = online ? requested : bundle.id;
+  const projectURL = (projectId,origin) => {
+    const url=new URL(baseURL.href);
+    if(origin){const external=new URL(origin);url.protocol=external.protocol;url.host=external.host;}
+    if(isFile)url.pathname+= 'index.html';
+    url.searchParams.set('p',projectId);
+    return url.href;
+  };
+  const storageScope = encodeURIComponent(baseURL.pathname)+':'+id;
+  // The file edition predates scoped keys. Pages publications never adopt another site's local edits.
+  function readLocal(key,oldFileKey) {
+    const value=localStorage.getItem(key);
+    if(value!==null||!isFile||bundle.id!=='ramenki'||!oldFileKey)return value;
+    const old=localStorage.getItem(oldFileKey);
+    if(old!==null)localStorage.setItem(key,old);
+    return old;
+  }
+  let roomURL=null;
+  if(config.roomUrl)try{
+    const url=new URL(config.roomUrl);if(url.protocol==='https:'&&!url.username&&!url.password)roomURL=url.href;
+  }catch{}
+  window.ProVisionRuntime=Object.freeze({online,isFile,bundle,id,baseURL:baseURL.href,projectURL,storageScope,readLocal,roomURL});
+  window.provisionProjectId=id;
+  const scene=online?'api/project/'+id+'/scene.js':'assets/scene.js';
+  function load(src) {
+    return new Promise((resolve,reject) => {
+      const script = document.createElement('script');
+      script.src = new URL(src,baseURL).href;
+      script.onload = resolve;
+      script.onerror = () => reject(new Error('Не удалось загрузить ' + src));
+      document.head.append(script);
+    });
+  }
+  async function start() {
+    if(!validId(bundle.id)||!validId(requested))throw new Error('Некорректная ссылка на проект.');
+    if(!online&&requested!==bundle.id)throw new Error('В этой версии доступен проект «'+bundle.name+'».');
+    await load(scene);
+    await Promise.all([load('assets/surface.js'), load('assets/measure-math.js'), load('assets/webgpu.js').catch(()=>{})]);
+    for (const name of ['viewer','room','markup','inspector','app']) await load('assets/'+name+'.js');
+    window.ProVisionRoom.start();
+  }
+  start().catch(error => {
+    const box = document.getElementById('stage-state');
+    box.hidden = false;
+    box.textContent = error.message + '. ';
+    const back=document.createElement('a');back.href=projectURL(bundle.id);back.textContent='Открыть «'+bundle.name+'»';box.append(back);
+  });
+})();
