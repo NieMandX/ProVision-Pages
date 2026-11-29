@@ -23,6 +23,10 @@
   <div class="sky-options">
     <label class="switch-row"><span>Небо Хошека–Уилки</span><input id="sky-enabled" type="checkbox" role="switch" checked><i></i></label>
     <fieldset id="sky-parameters">
+      <label for="sky-brightness">Яркость неба <output id="value-sky-brightness" for="sky-brightness">100%</output></label>
+      <input id="sky-brightness" type="range" min="0" max="300" step="5" value="100">
+      <label for="sun-brightness">Яркость солнца <output id="value-sun-brightness" for="sun-brightness">100%</output></label>
+      <input id="sun-brightness" type="range" min="0" max="300" step="5" value="100">
       <label for="sun-elevation">Высота солнца <output id="value-sun-elevation" for="sun-elevation">56°</output></label>
       <input id="sun-elevation" type="range" min="0" max="90" step="1" value="56">
       <label for="sun-azimuth">Азимут солнца <output id="value-sun-azimuth" for="sun-azimuth">299°</output></label>
@@ -40,5 +44,5 @@
 <dialog id="project-dialog"><header><h2>Проекты</h2><button data-close aria-label="Закрыть">×</button></header><ul id="project-list" class="room-list"></ul><form id="create-project" class="dialog-form"><h3>Новый проект</h3><label>Название<input required maxlength="80" name="name" placeholder="Название проекта"></label><label>Модель FBX<input type="file" required accept=".fbx" name="file"></label><button class="primary">Создать проект</button></form><p id="project-status" role="status"></p></dialog>
 <dialog id="identity-dialog"><header><h2>Имя участника</h2><button data-close aria-label="Закрыть">×</button></header><form id="identity-form" class="dialog-form"><label>Подпись к пометкам и камерам<input name="name" required maxlength="80" autocomplete="name"></label><button class="primary">Сохранить имя</button><output id="identity-status"></output></form></dialog>
 <dialog id="people-dialog"><header><h2>Участники проекта</h2><button data-close aria-label="Закрыть">×</button></header><ul id="people-list" class="room-list"></ul><button id="rename-user" class="secondary">Изменить моё имя</button><div class="invite"><label for="share-link">Ссылка на проект</label><div><input id="share-link" readonly><button id="share-button" class="primary">Копировать</button></div><small id="network-hint"></small></div></dialog>
-<script src="assets/boot.js?v=surface-segments-1" defer></script>
+<script src="assets/boot.js?v=sky-brightness-1" defer></script>
 </body></html>
