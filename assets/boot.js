@@ -38,7 +38,7 @@
     return new Promise((resolve,reject) => {
       const script = document.createElement('script');
       const url=new URL(src,baseURL);
-      if(release && src.startsWith('assets/') && src!=='assets/scene.js')url.searchParams.set('v',release);
+      if(release && src.startsWith('assets/'))url.searchParams.set('v',release);
       script.src=url.href;
       script.onload = resolve;
       script.onerror = () => reject(new Error('Не удалось загрузить ' + src));
@@ -49,10 +49,16 @@
     if(!validId(bundle.id)||!validId(requested))throw new Error('Некорректная ссылка на проект.');
     if(!online&&requested!==bundle.id)throw new Error('В этой версии доступен проект «'+bundle.name+'».');
     await load(scene);
+    const parts=window.ProVisionModelParts;
+    if(parts){
+      await Promise.all(parts.files.map(load));
+      await parts.finish();
+    }
     await load('assets/hosek-rgb-data.js');
     const ramenkiHash='4568d3380db1d88df495d621df3dcae1904ceee9161e4a2c5551279652fdb901';
     const lighting=[load('assets/sky.js')];
-    if(window.RAMENKI_MODEL?.metadata?.sourceSHA256===ramenkiHash){
+    const meta=window.RAMENKI_MODEL?.metadata;
+    if(meta?.reflectionProbes || meta?.sourceSHA256===ramenkiHash){
       lighting.push(load('assets/reflection-probes.js').catch(()=>{}));
     }
     await Promise.all(lighting);
