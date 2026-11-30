@@ -3,7 +3,6 @@
 
   const GROUPS = ["tall", "short", "podium", "site"];
   const ROLES = { glass: 0, stone: 1, metal: 2, ground: 3, foliage: 4, wood: 5, paving: 6 };
-  const ramenkiHash="4568d3380db1d88df495d621df3dcae1904ceee9161e4a2c5551279652fdb901";
   const TAU = Math.PI * 2;
   const DEG = 180 / Math.PI;
   const BACK = [233 / 255, 234 / 255, 229 / 255];
@@ -27,7 +26,7 @@
   const bounds = new Map();
   const pointerPositions = new Map();
   let canvas, gl, hasUint, webgl2, lost = false, generation = 0;
-  let surface, floorMesh, baseBounds, towersBounds, siteBounds, shadow, programs;
+  let surface, floorMesh, baseBounds, overviewBounds, towersBounds, siteBounds, shadow, programs;
   let cam, frame, animation, orbitOverview = 0, referenceSpan = 1, maxSpan = 1;
   let gesture, dragDistance = 0, queued = 0, layoutWidth = 1, layoutHeight = 1, pixelRatio = 1;
   let towerBoxes=[], towerAxis=[1,0];
@@ -182,14 +181,14 @@
     return {yaw:38,pitch:7,zoom:1.5+1.6*t,target:[8+13*t,141+13*t,32-3*t],projection:"perspective",fov:45,shift:0};
   }
   function matchesGlazing(pose){
-    if(window.RAMENKI_MODEL?.metadata?.sourceSHA256!==ramenkiHash||state.projection!=="perspective"||Math.abs(state.fov-45)>.001||Math.abs(state.shift)>.0001)return false;
+    if(!reflections||state.projection!=="perspective"||Math.abs(state.fov-45)>.001||Math.abs(state.shift)>.0001)return false;
     const p=glazingPose();
     return Math.abs(((pose.yaw-p.yaw+540)%360)-180)<.01&&Math.abs(pose.pitch-p.pitch)<.01&&Math.abs(pose.zoom-p.zoom)<.001&&p.target.every((v,i)=>Math.abs(v-pose.target[i])<.01);
   }
   function chooseView(name,group=null) {
     if(name==="glazing"){const p=glazingPose();return {theta:p.yaw/DEG,phi:p.pitch/DEG,target:p.target,span:referenceSpan/p.zoom};}
     const selected=group && bounds.get(group);
-    const b=valid(selected)?selected:baseBounds;
+    const b=valid(selected)?selected:(name==="overview"?overviewBounds:baseBounds);
     let theta=orbitOverview,phi=.285;
     if(name==="reverse"){theta+=Math.PI;phi=.29;}
     if(name==="front"){theta=orbitOverview-.31;phi=.035;}
@@ -262,7 +261,7 @@
   }
   function setPreset(name) {
     if(name==="glazing"){
-      if(!cam||!cameraControl||window.RAMENKI_MODEL?.metadata?.sourceSHA256!==ramenkiHash)return false;
+      if(!cam||!cameraControl||!reflections)return false;
       state.selected=null;return setCamera(glazingPose());
     }
     if(!["overview","reverse","front","top","fit"].includes(name)||!cam||!cameraControl)return;
@@ -878,7 +877,7 @@
     if(!materials.length)materials.push({id:0,roleName:"stone",color:[.85,.85,.83]});
     for(const [i,mat] of materials.entries()){
       materialLookup.set(String(mat.id??i),i);
-      mat.architecturalCoating=data.metadata?.sourceSHA256===ramenkiHash&&mat.id===8&&mat.roleName==="glass";
+      mat.architecturalCoating=!!reflections&&mat.roleName==="glass"&&["Glass_Base","Стекло - Прозрачное"].includes(mat.name);
       mat.roughness=clamp(Number(mat.roughness??({glass:.18,metal:.27,wood:.59,stone:.64,foliage:.77,ground:.83,paving:.75}[mat.roleName])),0,1);
       mat.metalness=clamp(Number(mat.metalness??(mat.roleName==="metal"?.80:mat.roleName==="glass"?.16:.02)),0,1);
       mat.opacity=clamp(Number(mat.opacity??1),0,1);
@@ -900,6 +899,11 @@
     for(const part of meshes)meshDefaults.push(part.mat);
     for(const b of bounds.values())if(valid(b))union(baseBounds,b);
     if(!valid(baseBounds))throw new Error("В сцене нет читаемых полигонов.");
+    overviewBounds={min:[...baseBounds.min],max:[...baseBounds.max]};
+    const groundFocus=data.metadata?.sectionOverviewMinY;
+    if(Number.isFinite(groundFocus)&&groundFocus<baseBounds.max[1]){
+      overviewBounds.min[1]=Math.max(baseBounds.min[1],groundFocus);
+    }
     const t=bounds.get("tall"),s=bounds.get("short");
     towersBounds=blankBounds();for(const b of [t,s])if(valid(b))union(towersBounds,b);
     siteBounds=bounds.get("site");sceneScale=Math.max(...dimensions(baseBounds),.0001);floorY=baseBounds.min[1]-sceneScale*.00065;maxSpan=sceneScale*2.8;

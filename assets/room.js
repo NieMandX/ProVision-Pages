@@ -82,7 +82,7 @@
     el('people-label').textContent=online?('В проекте · '+people.length):'Локально';
     el('people-button').dataset.live=String(online && connected);
     const current=online?state.project:bundle;
-    if(current){el('project-name').textContent=current.name;el('file-name').textContent=current.sourceFile;document.title=current.name+' · ProVision';}
+    if(current){el('project-name').textContent=current.name;el('file-name').textContent=window.RAMENKI_MODEL?.metadata?.sourceFile||current.sourceFile;document.title=current.name+' · ProVision';}
     const owner=state.camera?.ownerId;
     const b=el('camera-control'); b.hidden=!online||!user;
     b.textContent=owner===user?.id?'Завершить показ':owner?'Перехватить камеру':'Вести показ';

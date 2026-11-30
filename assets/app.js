@@ -3,6 +3,14 @@
   const view=window.RamenkiViewer, marks=window.RamenkiMarkup;
   const el=id=>document.getElementById(id), all=s=>Array.from(document.querySelectorAll(s));
   const seed=window.provisionProjectId==='ramenki', stage=document.querySelector('.stage');
+  if(seed){
+    const meta=window.RAMENKI_MODEL?.metadata;
+    for(const [group,top] of [['tall',meta?.tallTopM],['short',meta?.shortTopM]]){
+      if(!Number.isFinite(top))continue;
+      const value=top.toLocaleString('ru-RU',{maximumFractionDigits:2});
+      for(const label of all('[data-anchor="'+group+'"],[data-group="'+group+'"] .part-meta'))label.textContent=(top>0?'+':'')+value+' м';
+    }
+  }
   let timer=0;
   function notice(text){const box=el('notice');box.textContent=text;box.hidden=false;clearTimeout(timer);timer=setTimeout(()=>{box.hidden=true;},4500);}
   window.provisionNotice=notice;addEventListener('provision:notice',e=>notice(e.detail));
