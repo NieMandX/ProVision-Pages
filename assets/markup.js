@@ -3,7 +3,7 @@
   const canvas = document.querySelector('#model-canvas');
   const view = () => window.RamenkiViewer;
   const math = window.RamenkiMeasureMath;
-  const {online,id,storageScope,readLocal}=window.ProVisionRuntime;
+  const {shared,id,storageScope,readLocal}=window.ProVisionRuntime;
   const storageKey='provision.markup.v2:'+storageScope;
   const copy = x => JSON.parse(JSON.stringify(x));
   const uid = () => crypto.randomUUID?.() || Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
@@ -18,8 +18,8 @@
   const bar = document.querySelector('#context-bar');
   const seen = new Map();
   function tell(message) { window.dispatchEvent(new CustomEvent('provision:notice',{detail:message})); }
-  function own(item) { return !online || item.author?.id === window.ProVisionRoom?.user?.id; }
-  function localSave(){ if(!online)try{localStorage.setItem(storageKey,JSON.stringify(records));}catch{tell('Хранилище браузера заполнено. Последняя пометка не сохранена на диске.');} }
+  function own(item) { return !shared || (window.ProVisionRoom.canEdit() && !!item.author?.id && item.author.id===window.ProVisionRoom.user?.id); }
+  function localSave(){ if(!shared)try{localStorage.setItem(storageKey,JSON.stringify(records));}catch{tell('Хранилище браузера заполнено. Последняя пометка не сохранена на диске.');} }
   function packet(hit){
     return {point:Array.from(hit.point),normal:Array.from(hit.normal || [0,1,0]),group:hit.group || 'site'};
   }
@@ -87,10 +87,10 @@
   }
   function refresh(){changeVersion++;renderScene();context();window.dispatchEvent(new Event('provision:items'));}
   function replaceRemote(items){if(!Array.isArray(items))return;records=items;refresh();}
+  let historyEpoch=0;
+  function resetRemote(){historyEpoch++;undoStack=[];redoStack=[];records=[];cancel();refresh();}
   async function mutate(kind,item) {
-    if(online){
-      if(!window.ProVisionRoom?.user)throw Error('Дождитесь подключения к проекту.');
-      if(!window.ProVisionRoom.user.name?.trim())throw Error('Сначала укажите имя участника.');
+    if(shared){
       await window.ProVisionRoom.action(kind==='add'?{kind,item}:{kind,id:item.id});return;
     }
     if(kind==='add'){if(!records.some(i=>i.id===item.id))records.push({...item,author:item.author||{id:'local',name:window.ProVisionRoom.user?.name||'Локальный автор'},createdAt:item.createdAt||Date.now()});}
@@ -99,13 +99,14 @@
   }
   async function command(kind,item) {
     if(busy)return;busy=true;histButtons();
-    try{await mutate(kind,item);undoStack.push({kind,item:copy(item)});redoStack=[];}
+    const epoch=historyEpoch;
+    try{await mutate(kind,item);if(epoch===historyEpoch){undoStack.push({kind,item:copy(item)});redoStack=[];}}
     catch(e){tell(e.message);}
     finally{busy=false;histButtons();}
   }
   function histButtons(){document.querySelector('#undo').disabled=busy||(!undoStack.length&&!points.length);document.querySelector('#redo').disabled=busy||!redoStack.length;}
   async function history(back) {
-    if(busy)return;
+    if(busy||!window.ProVisionRoom.canEdit())return;
     if(back&&points.length){points.pop();renderScene();context();return;}
     const from=back?undoStack:redoStack,to=back?redoStack:undoStack,entry=from.at(-1);if(!entry)return;
     busy=true;histButtons();
@@ -171,7 +172,7 @@
   canvas.addEventListener('pointerdown',e=>{
     if(!e.isPrimary&&e.pointerType==='touch'&&down){cancelDrag();return;}
     if(!editTools.has(currentTool)||e.button!==0||!e.isPrimary||(e.shiftKey&&currentTool!=='draw')||busy)return;
-    if(online&&!window.ProVisionRoom?.named()){window.ProVisionRoom?.askName();return;}
+    if(shared&&!window.ProVisionRoom?.named()){window.ProVisionRoom?.askName();return;}
     const pos=xy(e);down={pos,id:e.pointerId};
     if(currentTool==='draw'){
       const h=hit(pos),plane=h&&view().drawingPlane(h);if(!plane){down=null;return;}
@@ -254,8 +255,8 @@
     }
   }
   function remove(id){const item=records.find(i=>i.id===id);if(item&&own(item))void command('delete',item);}
-  if(!online)try{records=JSON.parse(readLocal(storageKey,'provision.markup.v1.'+id)||'[]');if(!Array.isArray(records))records=[];}catch{records=[];}
-  window.RamenkiMarkup={setTool,cancel,finishArea,remove,undo:()=>history(true),redo:()=>history(false),replaceRemote,
+  if(!shared)try{records=JSON.parse(readLocal(storageKey,'provision.markup.v1.'+id)||'[]');if(!Array.isArray(records))records=[];}catch{records=[];}
+  window.RamenkiMarkup={setTool,cancel,finishArea,remove,undo:()=>history(true),redo:()=>history(false),replaceRemote,resetRemote,
     getItems:()=>records.slice(),getStrokes:()=>records.filter(x=>x.type==='stroke'),getMeasurements:()=>records.filter(x=>x.type==='distance'||x.type==='area'),getState:()=>({tool:currentTool,pointCount:points.length,version:changeVersion}),own};
   addEventListener('ramenki:ready',()=>{renderScene();context();});
   addEventListener('ramenki:change',scheduleOverlay);

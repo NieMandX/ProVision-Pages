@@ -24,6 +24,11 @@ dialog header button:hover {background:var(--soft)}
 .room-list li {padding:9px 0; border-bottom:1px solid var(--line)}
 .room-list a {color:var(--accent); font-weight:600; text-underline-offset:3px}
 .dialog-form, .invite {display:grid; gap:12px}
+#google-account {margin:16px 0 20px}
+#account-name {overflow-wrap:anywhere}
+#account-status {font-size:13px; color:var(--muted); line-height:1.5; margin:5px 0 12px}
+.account-actions {display:flex; gap:8px; flex-wrap:wrap}
+#people-dialog [hidden] {display:none}
 .dialog-form h3 {font-size:14px; margin:5px 0}
 .dialog-form label, .invite label {display:grid; gap:5px; font-weight:550; font-size:12px}
 .dialog-form input, .invite input, .render-options select {min-width:0; width:100%; padding:7px 9px; border:1px solid var(--line); border-radius:6px; background:var(--soft); color:var(--ink)}
