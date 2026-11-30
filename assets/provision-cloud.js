@@ -187,6 +187,9 @@
   window.ProVisionCloud = Object.freeze({
     configured, start, signIn, signOut, getUser: () => user,
     access: project => rpc('provision_access', { p_project: project }),
+    members: (project, action='list', email=null) => rpc('provision_members', {
+      p_project: project, p_action: action, p_email: email
+    }),
     state: (project, since = -1) => rpc('provision_state', { p_project: project, p_since: since }),
     action: (project, action) => rpc('provision_action', { p_project: project, p_action: action })
   });
