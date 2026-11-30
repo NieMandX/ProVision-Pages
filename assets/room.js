@@ -15,6 +15,7 @@
   let origins = [], queue = Promise.resolve(), pendingPose = null, poseTimer = 0, sendingPose = false, lastApplied = '';
   let connected = false, started = false, refreshing = false;
   let accessPhase=cloud?.configured?'loading':'unconfigured',identityEpoch=0;
+  let isAdmin=false, membersRequest=0, membersQueue=Promise.resolve(), revokeEmail='';
   const canEdit=()=>!cloudRoom || accessPhase==='member';
   const named = () => cloudRoom ? canEdit() : !!user?.name?.trim() && !/^Участник [0-9a-f]{4}$/.test(user.name);
   function accessHint(){
@@ -34,6 +35,11 @@
     event('state',{...state,user:null,reset:true});
   }
   function setPhase(next){
+    if(next!=='member' && isAdmin){
+      isAdmin=false;
+      resetMembers();
+      if(el('members-dialog').open)el('members-dialog').close();
+    }
     if(next===accessPhase){renderRoom();return;}
     accessPhase=next;
     if(!canEdit() && (connected || state.version>=0))clearRemote();
@@ -51,6 +57,7 @@
       const result=await cloud.state(id,-1);
       if(epoch!==identityEpoch)return;
       if(result?.user?.id!==account.id){setPhase('error');return;}
+      isAdmin=permission.isAdmin===true;
       setPhase('member');apply(result);
     }catch(error){if(epoch===identityEpoch)cloudFailure(error);}
   }
@@ -162,6 +169,7 @@
       el('account-name').textContent=user?.email || user?.name || '';
       el('google-login').hidden=!cloud?.configured||!!user||accessPhase==='loading';
       el('google-logout').hidden=!user;
+      el('manage-members').hidden=!isAdmin || !canEdit();
       el('access-retry').hidden=!['denied','error'].includes(accessPhase);
       el('people-list').hidden=!canEdit();
     }
@@ -181,6 +189,113 @@
       :/^(localhost|127\.0\.0\.1|\[::1\])$/.test(new URL(link).hostname)?'Этот адрес доступен на текущем компьютере. Откройте сервер по сетевому адресу, чтобы пригласить коллег.':(link.startsWith('http://')?'Откройте ссылку на устройстве с доступом к сети сервера.':'');
     if(!shared&&roomURL){const link=document.createElement('a');link.href=roomURL;link.textContent='Открыть совместный проект';hint.append(' ',link);}
   }
+  function resetMembers() {
+    ++membersRequest;
+    revokeEmail='';
+    el('invite-member').reset();
+    el('project-members').replaceChildren();
+    el('revoke-prompt').hidden=true;
+    el('revoke-question').textContent='';
+    el('members-status').textContent='';
+    el('members-retry').hidden=true;
+  }
+
+  function renderMembers(members) {
+    const list=el('project-members');
+    list.replaceChildren();
+    for(const member of members){
+      const row=document.createElement('li');
+      const info=document.createElement('div');
+      const status=document.createElement('small');
+      status.textContent=member.isAdmin ? 'Администратор' : member.accepted ? 'Редактор' : 'Ожидает первого входа';
+      info.append(member.email,status);
+      row.append(info);
+      if(!member.isAdmin){
+        const button=document.createElement('button');
+        button.type='button';
+        button.className='member-revoke';
+        button.textContent='Отозвать';
+        button.setAttribute('aria-label','Отозвать доступ для '+member.email);
+        button.onclick=()=>{
+          revokeEmail=member.email;
+          el('revoke-question').textContent='Отозвать доступ к проекту для '+member.email+'?';
+          el('revoke-prompt').hidden=false;
+          el('revoke-cancel').focus();
+        };
+        row.append(button);
+      }
+      list.append(row);
+    }
+  }
+
+  async function updateMembers(action='list', email=null) {
+    const dialog=el('members-dialog');
+    if(!isAdmin || !canEdit() || !dialog.open)return;
+    const request=++membersRequest, epoch=identityEpoch;
+    const current=()=>request===membersRequest && epoch===identityEpoch && isAdmin && dialog.open;
+    const controls=()=>dialog.querySelectorAll('input,button:not([data-close])');
+    for(const control of controls())control.disabled=true;
+    el('members-retry').hidden=true;
+    el('revoke-prompt').hidden=true;
+    el('revoke-question').textContent='';
+    revokeEmail='';
+    const status=el('members-status');
+    status.textContent=action==='list'?'Загружаем участников…':'Сохраняем изменения…';
+    // A reopened panel must read the result of any mutation still in flight.
+    const result=membersQueue.then(()=>current()?cloud.members(id,action,email):null);
+    membersQueue=result.catch(()=>{});
+    try{
+      const data=await result;
+      if(!current())return;
+      renderMembers(data.members);
+      status.textContent='';
+      if(action==='invite'){
+        el('invite-member').reset();
+        status.textContent='Доступ открыт для '+email+'. Передайте коллеге ссылку на модель.';
+      }else if(action==='revoke'){
+        status.textContent='Доступ отозван для '+email+'.';
+      }
+    }catch(error){
+      if(!current())return;
+      if([401,403].includes(error.status)){
+        await checkAccess(cloud.getUser());
+        return;
+      }
+      el('project-members').replaceChildren();
+      status.textContent=error.status===400 ? 'Проверьте адрес Google-аккаунта.' : 'Не удалось обновить участников. Проверьте список перед повторной попыткой.';
+      el('members-retry').hidden=false;
+    }finally{
+      if(current()){
+        for(const control of controls())control.disabled=false;
+        if(action!=='list')el('member-email').focus();
+      }
+    }
+  }
+
+  function wireMembers() {
+    const dialog=el('members-dialog');
+    el('manage-members').onclick=()=>{
+      if(!isAdmin || !canEdit())return;
+      resetMembers();
+      show(dialog);
+      void updateMembers();
+    };
+    dialog.addEventListener('close',()=>{if(!dialog.open)resetMembers();});
+    el('invite-member').onsubmit=e=>{
+      e.preventDefault();
+      const email=el('member-email').value.trim().toLowerCase();
+      if(email)void updateMembers('invite',email);
+    };
+    el('revoke-cancel').onclick=()=>{
+      revokeEmail='';
+      el('revoke-prompt').hidden=true;
+      el('revoke-question').textContent='';
+      el('member-email').focus();
+    };
+    el('revoke-confirm').onclick=()=>{if(revokeEmail)void updateMembers('revoke',revokeEmail);};
+    el('members-retry').onclick=()=>void updateMembers();
+  }
+
   async function listProjects() {
     const list=el('project-list');list.replaceChildren();
     const projects=online?(await api('/api/projects')).projects:[{...bundle,status:'ready'}];
@@ -195,6 +310,8 @@
   }
   function wire() {
     if(cloudRoom){
+      wireMembers();
+      el('account-privacy').hidden=false;
       el('google-account').hidden=false;el('rename-user').hidden=true;
       el('people-button').title='Аккаунт и доступ к проекту';
       el('people-dialog').querySelector('h2').textContent='Доступ к проекту';
