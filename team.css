@@ -1,0 +1,83 @@
+.project-pick, .room-people, .room-control {display:inline-flex; align-items:center; gap:7px; color:var(--ink); font-weight:550; border-radius:6px}
+.project-pick {max-width:27vw; padding:4px; font-size:12px}
+.project-pick span, .file #file-name {overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.project-pick .ico {width:12px; height:12px; color:var(--muted)}
+.project-pick:hover, .room-people:hover, .room-control:hover {background:var(--soft)}
+.file {display:inline-flex; align-items:center; gap:6px; min-width:0; max-width:min(32vw,380px); padding-left:9px; color:var(--muted); font:11px/1.4 var(--mono)}
+.file .ico {width:14px; height:14px}
+.room-people {position:relative; padding:0 8px; height:30px; font-size:11px}
+.room-people .ico {width:16px; height:16px}
+.live-dot {display:none; width:6px; height:6px; background:#248560; border-radius:50%}
+.room-people[data-live=true] .live-dot {display:inline-block}
+.room-control {position:absolute; right:78px; top:21px; z-index:3; padding:6px 10px; min-height:32px; background:var(--paper); box-shadow:var(--float-shadow); border:1px solid var(--line); font-size:12px}
+.room-control[aria-pressed=true] {color:var(--accent); border-color:var(--accent); background:var(--tint)}
+.mark-item small, .room-list small {display:block; color:var(--muted); font-size:11px}
+.mark-item span {overflow-wrap:anywhere}
+#comment-text {padding:6px; width:min(245px,65vw); border:1px solid var(--line); border-radius:5px; resize:vertical; max-height:100px; color:var(--ink)}
+dialog {width:min(431px,calc(100% - 28px)); max-height:83dvh; overflow:auto; padding:22px; background:var(--paper); border:1px solid var(--line); border-radius:12px; box-shadow:0 18px 70px #161e302b; color:var(--ink)}
+dialog::backdrop {background:#11182466}
+dialog header {display:flex; align-items:center; justify-content:space-between; gap:12px}
+dialog h2 {font-size:20px; font-weight:650; letter-spacing:-.6px; line-height:1.25; margin:0}
+dialog header button {width:35px; height:35px; font-size:22px; border-radius:6px; color:var(--muted)}
+dialog header button:hover {background:var(--soft)}
+.room-list {list-style:none; padding:0; margin:13px 0 18px}
+.room-list li {padding:9px 0; border-bottom:1px solid var(--line)}
+.room-list a {color:var(--accent); font-weight:600; text-underline-offset:3px}
+.dialog-form, .invite {display:grid; gap:12px}
+#google-account {margin:16px 0 20px}
+#account-name {overflow-wrap:anywhere}
+#account-status {font-size:13px; color:var(--muted); line-height:1.5; margin:5px 0 12px}
+.account-actions {display:flex; gap:8px; flex-wrap:wrap}
+#people-dialog [hidden] {display:none}
+.dialog-form h3 {font-size:14px; margin:5px 0}
+.dialog-form label, .invite label {display:grid; gap:5px; font-weight:550; font-size:12px}
+.dialog-form input, .invite input, .render-options select {min-width:0; width:100%; padding:7px 9px; border:1px solid var(--line); border-radius:6px; background:var(--soft); color:var(--ink)}
+.primary, .secondary {padding:8px 12px; border-radius:6px; font-size:13px; font-weight:600}
+.primary {background:var(--selected); color:var(--selected-ink)}
+.primary:hover {filter:brightness(.9)}
+.secondary {background:var(--soft)}
+.invite {margin-top:19px; gap:6px}
+.invite>div {display:flex; gap:6px}
+.invite small, #project-status, #identity-status {font-size:12px; color:var(--muted)}
+#project-status:empty {display:none}
+.dialog-form button {justify-self:start}
+.render-settings summary {position:relative; display:flex; align-items:center; justify-content:space-between; gap:12px; min-height:20px; list-style:none; font-size:14px; font-weight:600; cursor:pointer}
+.render-settings summary::-webkit-details-marker {display:none}
+.render-settings summary::after {content:''; width:6px; height:6px; border:solid var(--muted); border-width:0 1.5px 1.5px 0; margin-right:4px; transform:rotate(-45deg)}
+.render-settings[open] summary::after {transform:rotate(45deg)}
+.render-options {display:grid; grid-template-columns:auto minmax(0,1fr); align-items:center; gap:8px 10px; margin-top:12px}
+.render-options label, .sky-options fieldset label {font-size:12px}
+.render-options select {font-size:12px}
+.render-options p {grid-column:1/-1; font-size:11px; color:var(--muted); margin:1px 0 0}
+.sky-options {margin-top:11px}
+.sky-options output[for^=sun-] {color:#edcd90}
+.sky-options fieldset {display:grid; gap:4px; margin:8px 0 0; padding:0; border:0; min-width:0}
+.sky-options fieldset:disabled {opacity:.55}
+.sky-options fieldset label {display:flex; justify-content:space-between; gap:8px}
+.sky-options output {color:var(--muted); font-variant-numeric:tabular-nums}
+.sky-options :is(#sun-elevation,#sun-azimuth,#sun-brightness) {accent-color:#dbbc7d}
+.sky-options input[type=range] {width:100%; min-width:0; height:24px; margin:0 0 3px; accent-color:var(--accent)}
+.inspector .pv-ins-section, .inspector .pv-ins-view {color:var(--ink)}
+.inspector .pv-ins-label, .inspector .pv-ins-slider output, .inspector .pv-ins-view small,
+.inspector .pv-ins-empty, .inspector .pv-ins-assigned {color:var(--muted)}
+.inspector .pv-ins-button, .inspector .pv-ins-select, .inspector .pv-ins-name {background:var(--soft); color:var(--ink); border-color:var(--line)}
+.inspector .pv-ins-button:hover, .inspector .pv-ins-view:hover {background:var(--soft)}
+.inspector .pv-ins-button[aria-pressed=true] {color:var(--selected-ink); border-color:var(--selected); background:var(--selected)}
+.inspector .pv-ins-remove:hover {color:#f1c8c1; background:#46363a}
+.inspector .pv-ins-button.pv-ins-primary {background:var(--selected); border-color:var(--selected); color:var(--selected-ink)}
+.inspector .pv-ins-slider input {accent-color:var(--accent)}
+.inspector .pv-ins-status {color:var(--accent)}
+.inspector .pv-ins-camrow {border-color:var(--line)}
+.inspector .pv-ins-section :is(button,input,select):focus-visible {outline:2px solid var(--focus); outline-offset:2px}
+@media (max-width:740px) {
+  .file {display:none}
+  .project-pick {font-size:12px; max-width:27vw; padding:8px 2px}
+  .room-control {right:55px; top:13px; max-width:39vw; font-size:11px}
+  .header-end .room-people {height:35px; padding:0 7px}
+  .header-end .icon-btn {min-width:34px; height:35px}
+}
+@media (max-width:500px) {
+  .room-people {width:35px; justify-content:center; padding:0}
+  .room-people #people-label {position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap}
+  .room-people[data-live=true] .live-dot {position:absolute; top:5px; right:3px}
+}
