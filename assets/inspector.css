@@ -26,6 +26,9 @@
 .pv-ins-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
 .pv-ins-actions>* { flex: 1 1 auto; }
 #model-canvas.pv-ins-pick { cursor: crosshair; }
+#pv-material-picker { display: inline-flex; align-items: center; gap: 7px; margin-top: 8px; }
+#pv-material-picker svg { flex: none; }
+#pv-cancel-pick:not([hidden]) { position: absolute; z-index: 6; top: 64px; left: 12px; background: var(--panel, #fff); }
 .pv-ins-save { display: grid; gap: 9px; }
 .pv-ins-saved { margin-top: 13px; }
 .pv-ins-camrow { display: flex; align-items: stretch; border-top: 1px solid #e2e4dd; }

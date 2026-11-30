@@ -275,7 +275,7 @@
     animateCamera(chooseView("focus",state.selected),"focus");
   }
   function setMode(name){if(["model","clay","wire"].includes(name)){state.mode=name;requestRender();}}
-  function setTool(name){if(["orbit","pan","draw","erase","measure","area","comment"].includes(name)){state.tool=name;if(canvas)canvas.dataset.tool=name;requestRender();}}
+  function setTool(name){if(["orbit","pan","draw","erase","measure","area","comment","material-picker"].includes(name)){state.tool=name;if(canvas)canvas.dataset.tool=name;requestRender();}}
   function setGrid(on){state.grid=!!on;requestRender();}
   function zoomBy(scale) {
     if(!cam||!cameraControl||!Number.isFinite(scale)||scale<=0)return;
@@ -283,7 +283,10 @@
   }
   function hitTest(x,y) {
     if(!surface)return null;const ray=rayAt(x,y);
-    return ray?surface.intersect(ray.origin,ray.direction,(mesh,index)=>state.mode!=="model"||materials[meshes[index].mat].opacity>.025):null;
+    const hit=ray&&surface.intersect(ray.origin,ray.direction,(mesh,index)=>state.mode!=="model"||materials[meshes[index].mat].opacity>.025);
+    if(!hit)return null;
+    const materialIndex=meshes[hit.meshIndex].mat;
+    return {...hit,materialId:Number(materials[materialIndex].id??materialIndex)};
   }
   function drawingPlane(hit){return surface?.drawingPlane(hit)??null;}
   function setStrokes(value) {
@@ -292,10 +295,10 @@
 
   const previewVert = `
     precision highp float;
-    attribute vec3 pos; attribute vec3 norm; attribute vec2 uv;
+    attribute vec3 pos; attribute vec3 norm; attribute vec2 uv; attribute float visibility;
     uniform mat4 vp; uniform mat4 lightVP;
-    varying vec3 world; varying vec3 normal; varying vec3 lightCoord; varying vec2 texUV;
-    void main(){world=pos;normal=norm;texUV=uv;lightCoord=(lightVP*vec4(pos,1.0)).xyz*.5+.5;gl_Position=vp*vec4(pos,1.0);}
+    varying vec3 world; varying vec3 normal; varying vec3 lightCoord; varying vec2 texUV; varying float ambientVisibility;
+    void main(){world=pos;normal=norm;texUV=uv;ambientVisibility=visibility;lightCoord=(lightVP*vec4(pos,1.0)).xyz*.5+.5;gl_Position=vp*vec4(pos,1.0);}
   `;
   const skyShader = `
     uniform sampler2D skyMap;
@@ -321,12 +324,29 @@
   const previewFrag = `
     precision highp float;
     ${skyShader}
-    varying vec3 world; varying vec3 normal; varying vec3 lightCoord; varying vec2 texUV;
+    varying vec3 world; varying vec3 normal; varying vec3 lightCoord; varying vec2 texUV; varying float ambientVisibility;
     uniform vec3 eyeAxis;uniform vec3 eyePosition;uniform float perspectiveCamera;uniform float eyeDistance; uniform vec3 base; uniform vec3 back; uniform vec3 ink;
     uniform float material; uniform float roughness; uniform float metalness; uniform float opacity; uniform float scaleY; uniform float baseY; uniform float mode; uniform float chosen; uniform float isFloor; uniform float grid;
     uniform float textured; uniform float cutoff; uniform float shadowReady; uniform float texel; uniform float worldPerPx;
     uniform vec3 footA; uniform vec3 footB; uniform vec3 boxCenterA;uniform vec3 boxCenterB;uniform vec3 halfA;uniform vec3 halfB;uniform vec2 boxAxis;uniform float owner; uniform sampler2D shadowMap; uniform sampler2D colorMap;
     uniform sampler2D sceneProbe;uniform vec3 probeCenter;uniform float useProbe,groundY,lowQuality,coatedGlass;
+    uniform sampler2D detailMap;uniform float useDetail,sourceRough,fresnel0,specularLevel,probeLodScale;uniform vec2 irradianceGain;
+    vec3 toLinear(vec3 c){return mix(c/12.92,pow((max(c,vec3(0.))+.055)/1.055,vec3(2.4)),step(vec3(.04045),c));}
+    vec3 toDisplay(vec3 c){c=max(c,vec3(0.));return mix(12.92*c,1.055*pow(c,vec3(1./2.4))-.055,step(vec3(.0031308),c));}
+    vec3 mappedNormal(vec3 n,vec2 xy) {
+#ifdef SURFACE_DERIVATIVES
+      vec3 dx=dFdx(world),dy=dFdy(world);vec2 ux=dFdx(texUV),uy=dFdy(texUV);
+      float determinant=ux.x*uy.y-ux.y*uy.x;
+      vec3 tangent=(dx*uy.y-dy*ux.y)*sign(determinant);
+      tangent-=n*dot(n,tangent);
+      if(abs(determinant)>1e-12&&dot(tangent,tangent)>1e-12){
+        tangent=normalize(tangent);vec3 bitangent=cross(n,tangent);
+        bitangent*=sign(dot(bitangent,(dy*ux.x-dx*uy.x)*sign(determinant)));
+        return normalize(tangent*xy.x+bitangent*xy.y+n*sqrt(max(0.,1.-dot(xy,xy))));
+      }
+#endif
+      return n;
+    }
     float unpackZ(vec2 p){return p.x+p.y/255.0;}
     float shadowAt(vec3 n){
       if(shadowReady<.5 || min(lightCoord.x,lightCoord.y)<.001 || max(lightCoord.x,lightCoord.y)>.999 || lightCoord.z>1.0)return 1.;
@@ -356,24 +376,34 @@
       float entry=max(lo.x,max(lo.y,lo.z)),exitAt=min(hi.x,min(hi.y,hi.z));
       return exitAt>max(entry,.015)&&entry>.015?entry:-1.;
     }
-    vec3 glassEnvironment(vec3 ray){
-      vec3 env=hasSky>.5?skyRadiance(ray):mix(vec3(.40,.43,.40),vec3(.64,.76,.83),smoothstep(-.43,.37,ray.y));
+    vec3 glassEnvironment(vec3 ray,float lod){
+      // The analytic sun is evaluated separately by GGX. Probe RGB is premultiplied linear light.
+      vec3 env=toLinear(hasSky>.5?texture2D(skyMap,skyUV(ray)).rgb:mix(vec3(.40,.43,.40),vec3(.64,.76,.83),smoothstep(-.43,.37,ray.y)));
+      if(useProbe<.5)return env;
       float towerHit=-1.;
       if(owner<1.5)towerHit=owner<.5?otherTowerDistance(ray,boxCenterB,halfB):otherTowerDistance(ray,boxCenterA,halfA);
-      if(useProbe<.5){
-        if(towerHit>0.)env*=vec3(.66,.72,.78);
-        return env;
-      }
       float t=towerHit;
       if(ray.y<-.0001){float planeHit=(groundY-world.y)/ray.y;if(planeHit>.015&&(t<0.||planeHit<t))t=planeHit;}
       if(t<=0.)return env;
-      vec4 hit=texture2D(sceneProbe,skyUV(normalize(world+ray*t-probeCenter)));
-      return env*(1.-hit.a)+hit.rgb*(.8*skyGain+.2*sunGain);
+      vec4 hit=PROBE_SAMPLE(sceneProbe,skyUV(normalize(world+ray*t-probeCenter)),lod);
+      return env*(1.-hit.a)+hit.rgb*dot(vec2(.8,.2),irradianceGain);
+    }
+    // A small roughness cone filters the two scene captures in reflection space.
+    vec3 filteredEnvironment(vec3 r,float rough){
+      float lod=log2(1.+rough*rough*probeLodScale);vec3 central=glassEnvironment(r,lod);
+      if(rough<=(lowQuality>.5?.28:.085))return central;
+      vec3 t=normalize(cross(r,abs(r.y)<.95?vec3(0.,1.,0.):vec3(1.,0.,0.)))*rough*rough*.72;
+      vec3 b=cross(r,t);
+      vec3 side=glassEnvironment(normalize(r+t),lod)+glassEnvironment(normalize(r-t),lod);
+      if(lowQuality>.5)return central*.5+side*.25;
+      return central*.4+.15*(side+glassEnvironment(normalize(r+b),lod)+glassEnvironment(normalize(r-b),lod));
     }
     void main(){
       vec4 imageColor=vec4(1.0);if(textured>.5){imageColor=texture2D(colorMap,texUV);if(imageColor.a<cutoff)discard;}
       vec3 eye=perspectiveCamera>.5?normalize(eyePosition-world):eyeAxis;
       vec3 n=normalize(normal);if(!gl_FrontFacing)n=-n;
+      vec4 detail=vec4(.5,.5,roughness,1.);
+      if(useDetail>.5&&mode<.5){detail=texture2D(detailMap,texUV);n=mappedNormal(n,(detail.rg*255.-128.)/127.);}
       float lit=clamp(dot(n,sun),0.,1.);float sh=shadowAt(n);
       if(isFloor>.5){
         float shade=(1.-sh)*.092*sunGain+max(contact(footA),contact(footB))*.085*skyGain;
@@ -385,54 +415,46 @@
       if(mode>1.5){gl_FragColor=vec4(mix(vec3(.925,.929,.908),vec3(.79,.81,.79),(.35-.25*n.y)*(1.-.18*lit)),1.);return;}
       float hemi=clamp(.5+.5*n.y,0.,1.);float sunlight=hasSky>.5?sunIntensity:1.;
       float soft=max(0.,(.73+.095*hemi)*skyGain+(.225*lit*sunlight*(.48+.52*sh)-.045*(1.-sh))*sunGain);
-      float rough=clamp(roughness,.045,.99);
+      float rough=clamp(roughness+(useDetail>.5?detail.b-sourceRough:0.),.045,.99);
       vec3 reflected=reflect(-eye,n);
-      float skyHem=smoothstep(-.51,.40,reflected.y);
-      vec3 surroundings=mix(vec3(.46,.464,.424),vec3(.67,.767,.815),skyHem);
-      float broad=clamp(dot(reflected,normalize(vec3(.78,.12,-.54)))*.59+.46,0.,1.);
-      surroundings*=.73+.32*broad;
-      if(hasSky>.5)surroundings=texture2D(skyMap,skyUV(reflected)).rgb;
       vec3 c;
       float alpha=mode<.5?opacity*imageColor.a:1.;
       if(mode>.5){
         vec3 clay=mix(vec3(.82,.81,.775),vec3(.91,.90,.853),hemi*.6+.2);
         c=clay*soft+vec3(.018,.015,.009)*lit*sunGain;
       }else if(material<.5){
-        vec3 r=reflected;vec3 env=glassEnvironment(r);
-        if(rough>(lowQuality>.5?.28:.085)){
-          float spread=rough*rough*.48;
-          vec3 across=normalize(cross(r,abs(r.y)<.95?vec3(0.,1.,0.):vec3(1.,0.,0.)))*spread;
-          vec3 along=cross(r,across);
-          vec3 lateral=glassEnvironment(normalize(r+across))+glassEnvironment(normalize(r-across));
-          if(lowQuality>.5)env=.5*env+.25*lateral;
-          else env=.40*env+.15*(lateral+glassEnvironment(normalize(r+along))+glassEnvironment(normalize(r-along)));
-        }
-        // Solar-control coating is an appearance choice for the supplied curtain wall.
-        float f0=mix(.04,.07317073,coatedGlass);
+        vec3 env=filteredEnvironment(reflected,rough);
+        float f0=fresnel0>=0.?fresnel0:mix(.04,.07317073,coatedGlass);
         float fres=f0+(1.-f0)*pow(1.-clamp(abs(dot(n,eye)),0.,1.),5.);
-        float doublePane=4.*fres/(1.+3.*fres);
+        // Imported optical IOR describes the effective material; legacy glass approximates four interfaces.
+        float doublePane=fresnel0>=0.?fres:4.*fres/(1.+3.*fres);
         float reflectedShare=clamp((doublePane+.10*metalness*(1.-doublePane))*(1.-.18*rough),0.,.985)*smoothstep(0.,.06,opacity);
         float bodyShare=(1.-reflectedShare)*opacity,cover=reflectedShare+bodyShare;
         vec3 body=base*vec3(.36,.46,.52)*(.84+.16*hemi)*(.8*skyGain+.2*sunGain);
         if(textured>.5)body*=mix(vec3(1.),imageColor.rgb,.18);
-        if(coatedGlass>.5){
-          vec3 energy=pow(env,vec3(2.2))*reflectedShare+pow(body,vec3(2.2))*bodyShare;
-          c=pow(energy/max(cover,.00001),vec3(1./2.2));
-        }else c=(env*reflectedShare+body*bodyShare)/max(cover,.00001);
-        c+=ggx(n,eye,sun,rough,vec3(.04))*.20*sh*sunlight*sunGain*sunColor;
+        vec3 energy=(env*reflectedShare+toLinear(body)*bodyShare)/max(cover,.00001);
+        c=toDisplay(energy+ggx(n,eye,sun,rough,vec3(f0))*.36*sh*sunlight*irradianceGain.y*sunColor);
         alpha=cover*imageColor.a;
       }else{
-        vec3 pigment=base;
-        if(textured>.5)pigment=mix(pigment,imageColor.rgb,material>3.5&&material<4.5?.93:.70);
-        c=pigment*soft;
-        c=mix(c,surroundings*mix(vec3(1.),pigment,.53),metalness*(.34+.40*(1.-rough)));
-        float grazing=pow(1.-abs(dot(n,eye)),3.);
-        c+=ggx(n,eye,sun,rough,mix(vec3(.04),pigment,metalness))*(.34+.30*sh)*sunGain+vec3(.015)*grazing*(1.-rough)*skyGain;
-        if(material>1.5&&material<2.5){float glint=pow(max(dot(reflect(-sun,n),eye),0.),31.);c+=vec3(.13,.115,.092)*glint*sunGain+.017*hemi*skyGain;}
+        vec3 pigment=toLinear(base)*toLinear(imageColor.rgb);
+        float facing=clamp(abs(dot(n,eye)),0.,1.);
+        float spec=specularLevel*detail.a;vec3 spec0=mix(vec3((fresnel0<0.?.04:fresnel0)*spec),pigment,metalness);
+        // Rough surfaces retain broad sky illumination, smooth metal resolves local geometry.
+        vec3 up=normalize(vec3(n.x,.55+max(n.y,0.),n.z));
+        vec3 ambient=vec3(.36+.20*hemi)*irradianceGain.x;
+        if(hasSky>.5)ambient=(vec3(.15+.06*hemi)*irradianceGain.x+.60*toLinear(texture2D(skyMap,skyUV(up)).rgb))*(.83+.17*hemi);
+        vec3 direct=sunColor*(.83*lit*sh*sunlight*irradianceGain.y);
+        // The bake measures first-hit visibility; allow residual indirect light from surrounding surfaces.
+        float indirectVisibility=mix(.45,1.,ambientVisibility);
+        vec3 energy=pigment*(1.-metalness)*(vec3(1.)-spec0)*(ambient*indirectVisibility+direct);
+        vec3 reflectance=spec0+(max(vec3((1.-rough)*mix(spec,1.,metalness)),spec0)-spec0)*pow(1.-facing,5.);
+        vec3 env=metalness>.1?filteredEnvironment(reflected,rough):glassEnvironment(normalize(mix(reflected,up,rough*rough*.58)),0.);
+        energy+=env*reflectance+ggx(n,eye,sun,rough,spec0)*sh*sunlight*irradianceGain.y*sunColor;
+        c=toDisplay(energy);
       }
       float rim=pow(1.-abs(dot(eye,n)),2.7);
       if(chosen>.5)c=mix(c,ink,.12+.18*rim);
-      if(hasSky>.5&&!(mode<.5&&material<.5))c*=mix(vec3(1.),sunColor,.22*lit*sunlight*sunGain);
+      if(hasSky>.5&&mode>.5)c*=mix(vec3(1.),sunColor,.22*lit*sunlight*sunGain);
       gl_FragColor=vec4(clamp(c,0.,1.),alpha);
     }
   `;
@@ -465,10 +487,10 @@
   function buffer(data,type=gl.ARRAY_BUFFER){
     const b=gl.createBuffer();gl.bindBuffer(type,b);gl.bufferData(type,data,gl.STATIC_DRAW);return b;
   }
-  function attribute(index,source,size,constant=[0,0,0]){
+  function attribute(index,source,size,constant=[0,0,0],type=gl.FLOAT){
     if(index==null||index<0)return;
-    if(source){gl.bindBuffer(gl.ARRAY_BUFFER,source);gl.enableVertexAttribArray(index);gl.vertexAttribPointer(index,size,gl.FLOAT,false,0,0);}
-    else{gl.disableVertexAttribArray(index);if(size===2)gl.vertexAttrib2f(index,constant[0],constant[1]);else gl.vertexAttrib3f(index,...constant);}
+    if(source){gl.bindBuffer(gl.ARRAY_BUFFER,source);gl.enableVertexAttribArray(index);gl.vertexAttribPointer(index,size,type,type===gl.UNSIGNED_BYTE,0,0);}
+    else{gl.disableVertexAttribArray(index);if(size===1)gl.vertexAttrib1f(index,constant[0]);else if(size===2)gl.vertexAttrib2f(index,constant[0],constant[1]);else gl.vertexAttrib3f(index,...constant);}
   }
   function typedIndices(indices,positions){
     if(!indices?.length)return null;
@@ -478,15 +500,15 @@
     return {indices,count:indices.length};
   }
   function expanded(values,indices,step) {
-    if(!values)return null;const out=new Float32Array(indices.length*step);
+    if(!values)return null;const out=new values.constructor(indices.length*step);
     for(let i=0;i<indices.length;i++)for(let j=0;j<step;j++)out[i*step+j]=values[indices[i]*step+j];
     return buffer(out);
   }
   function upload(mesh) {
     const draw=typedIndices(mesh.indices,mesh.positions),line=typedIndices(mesh.edges,mesh.positions);
-    const v={pos:buffer(mesh.positions),norm:mesh.normals?buffer(mesh.normals):null,uv:mesh.uvs?buffer(mesh.uvs):null};
+    const v={pos:buffer(mesh.positions),norm:mesh.normals?buffer(mesh.normals):null,uv:mesh.uvs?buffer(mesh.uvs):null,ao:mesh.ao?buffer(mesh.ao):null};
     for(const [item,onlyPos] of [[draw,false],[line,true]])if(item?.indices){
-      item.pos=expanded(mesh.positions,item.indices,3);if(!onlyPos){item.norm=expanded(mesh.normals,item.indices,3);item.uv=expanded(mesh.uvs,item.indices,2);}
+      item.pos=expanded(mesh.positions,item.indices,3);if(!onlyPos){item.norm=expanded(mesh.normals,item.indices,3);item.uv=expanded(mesh.uvs,item.indices,2);item.ao=expanded(mesh.ao,item.indices,1);}
       delete item.indices;
     }
     return {v,draw,line,src:mesh};
@@ -494,14 +516,54 @@
   function issue(mesh,pg,lines=false){
     const op=lines?gl.LINES:gl.TRIANGLES,it=lines?mesh.line:mesh.draw;if(!it)return;
     const src=it.pos?it:mesh.v;
-    attribute(pg.a.pos,src.pos,3);attribute(pg.a.norm,src.norm,3,[0,1,0]);attribute(pg.a.uv,src.uv,2);
+    attribute(pg.a.pos,src.pos,3);attribute(pg.a.norm,src.norm,3,[0,1,0]);attribute(pg.a.uv,src.uv,2);attribute(pg.a.visibility,src.ao,1,[1],gl.UNSIGNED_BYTE);
     if(it.buf){gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,it.buf);gl.drawElements(op,it.count,it.type,0);}
     else gl.drawArrays(op,0,it.count);
+  }
+  // Surface maps hold linear data. Pack them once into RG normal, B roughness,
+  // A specular level. Raw, bottom-up bytes avoid browser alpha premultiplication.
+  async function loadSurfaceMap(mat,limit) {
+    const keys=["normalMap","roughnessMap","reflectionMap"];
+    if(!keys.some(key=>mat[key]))return null;
+    const images=await Promise.all(keys.map(async key=>{
+      if(!mat[key])return null;
+      const image=new Image();image.src=mat[key];await image.decode();return image;
+    }));
+    const extent=images.find(Boolean),scale=Math.min(1,limit/Math.max(extent.width,extent.height));
+    const size=n=>Math.min(limit,2**Math.round(Math.log2(Math.max(1,n*scale))));
+    const width=size(extent.width),height=size(extent.height);
+    const staging=document.createElement("canvas");staging.width=width;staging.height=height;
+    const ctx=staging.getContext("2d",{willReadFrequently:true});
+    const channels=images.map(image=>{
+      if(!image)return null;
+      ctx.drawImage(image,0,0,width,height);return ctx.getImageData(0,0,width,height).data;
+    });
+    const [normal,rough,spec]=channels,data=new Uint8Array(4*width*height);
+    const defaultRough=Math.round(mat.sourceRoughness*255);
+    for(let y=0;y<height;y++)for(let x=0;x<width;x++){
+      const src=(y*width+x)*4,dst=((height-1-y)*width+x)*4;
+      data[dst]=normal?normal[src]:128;data[dst+1]=normal?normal[src+1]:128;
+      data[dst+2]=rough?rough[src]:defaultRough;data[dst+3]=spec?spec[src]:255;
+    }
+    return {width,height,data};
+  }
+  async function uploadSurfaceGL(mat,texture,revision) {
+    const packed=await loadSurfaceMap(mat,Math.min(qualityCaps[state.qualityEffective].texture,gl.getParameter(gl.MAX_TEXTURE_SIZE)));
+    if(!packed||lost||revision!==generation||mat.tex!==texture)return;
+    const detail=gl.createTexture();gl.activeTexture(gl.TEXTURE4);gl.bindTexture(gl.TEXTURE_2D,detail);
+    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,packed.width,packed.height,0,gl.RGBA,gl.UNSIGNED_BYTE,packed.data);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+    gl.generateMipmap(gl.TEXTURE_2D);mat.surfaceTexture=detail;requestRender();
   }
   function makeTexture(material) {
     const tex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,tex);
     gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array([255,255,255,255]));
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);material.tex=tex;material.loaded=false;
+    material.surfaceTexture=null;
+    if(material.normalMap||material.roughnessMap||material.reflectionMap){
+      uploadSurfaceGL(material,tex,generation).catch(error=>console.warn("ProVision surface map",material.name,error.message));
+    }
     if(!material.texture)return;
     const img=new Image(),revision=generation;img.onload=()=>{
       if(lost||revision!==generation||material.tex!==tex)return;
@@ -541,18 +603,28 @@
     lightMatrix=orthoFrame(st,theta,phi,sp*1.04,1,depth).m;
   }
   let reflections=null,probeTextures={};
+  const probeLinear=Float32Array.from({length:256},(_,byte)=>{
+    const c=byte/255;return c<=.04045?c/12.92:((c+.055)/1.055)**2.4;
+  });
+  function linearProbePixels(source){
+    const data=source.slice();
+    for(let i=0;i<data.length;i+=4){
+      const alpha=data[i+3];
+      for(let k=0;k<3;k++)data[i+k]=Math.round(alpha*probeLinear[data[i+k]]);
+    }
+    return data;
+  }
   function panoramaTexture(image,premultiply=false){
     const texture=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,texture);
-    let pixels=image?.pixels||new Uint8Array(4);
-    if(image&&premultiply){
-      pixels=pixels.slice();for(let i=0;i<pixels.length;i+=4){const a=pixels[i+3]/255;for(let k=0;k<3;k++)pixels[i+k]=Math.round(pixels[i+k]*a);}
-    }
+    const source=image?.pixels||new Uint8Array(4);
+    const pixels=premultiply?linearProbePixels(source):source;
     gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,image?.width||1,image?.height||1,0,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
     const pot=image&&!(image.width&(image.width-1))&&!(image.height&(image.height-1));
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,pot?gl.REPEAT:gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
-    // The panorama crosses a repeating azimuth seam. Roughness is filtered in angular space.
-    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+    const mipmapped=premultiply&&(webgl2||pot);
+    if(mipmapped)gl.generateMipmap(gl.TEXTURE_2D);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,mipmapped?gl.LINEAR_MIPMAP_LINEAR:gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
     return texture;
   }
@@ -603,7 +675,10 @@
     const b=bounds.get(id);if(!valid(b))return [1e8,1e8,1];const c=center(b),d=dimensions(b);return [c[0],c[2],Math.max(d[0],d[2])*.85];
   }
   function setupGPU(){
-    generation++;programs={main:program(previewVert,previewFrag),depth:program(solidVert,depthFrag),line:program(solidVert,lineFrag),sky:program(skyVert,skyFrag)};
+    generation++;
+    const derivatives=webgl2?"#define SURFACE_DERIVATIVES 1\n":gl.getExtension("OES_standard_derivatives")?"#extension GL_OES_standard_derivatives : enable\n#define SURFACE_DERIVATIVES 1\n":"";
+    const lod=webgl2?"#define PROBE_SAMPLE(s,uv,level) textureLod(s,uv,level)\n":gl.getExtension("EXT_shader_texture_lod")?"#extension GL_EXT_shader_texture_lod : enable\n#define PROBE_SAMPLE(s,uv,level) texture2DLodEXT(s,uv,level)\n":"#define PROBE_SAMPLE(s,uv,level) texture2D(s,uv)\n";
+    programs={main:program(previewVert,lod+derivatives+previewFrag),depth:program(solidVert,depthFrag),line:program(solidVert,lineFrag),sky:program(skyVert,skyFrag)};
     skyTriangle=buffer(new Float32Array([-1,-1,3,-1,-1,3]));skyTexture=null;skyVersion=null;
     gl.activeTexture(gl.TEXTURE3);probeTextures={none:panoramaTexture(null)};
     if(reflections)for(const key of ["tall","short"])probeTextures[key]=panoramaTexture(reflections[key],true);
@@ -640,6 +715,7 @@
     gl.depthMask(true);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);gl.enable(gl.DEPTH_TEST);gl.disable(gl.BLEND);
     gl.disable(gl.CULL_FACE);updateSkyTexture();if(daylight)drawSky();
     const pg=programs.main;gl.useProgram(pg.pr);skyUniforms(pg);
+    gl.uniform2f(pg.u.irradianceGain,daylight?skySettings.skyBrightness:1,daylight?skySettings.sunBrightness:1);
     gl.uniform1f(pg.u.lowQuality,state.qualityEffective==="low"?1:0);
     gl.uniform1f(pg.u.groundY,reflections?.groundY??floorY);gl.activeTexture(gl.TEXTURE3);gl.bindTexture(gl.TEXTURE_2D,probeTextures.none);gl.uniform1i(pg.u.sceneProbe,3);
     gl.uniform1f(pg.u.scaleY,dimensions(baseBounds)[1]);gl.uniform1f(pg.u.baseY,baseBounds.min[1]);
@@ -653,7 +729,8 @@
     gl.uniform1f(pg.u.texel,1/shadow.size);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,shadow.tex);
     gl.uniform1i(pg.u.shadowMap,0);gl.uniform1f(pg.u.shadowReady,shadow.ok?1:0);
     gl.uniform1f(pg.u.mode,state.mode==="model"?0:state.mode==="clay"?1:2);
-    gl.uniform1f(pg.u.isFloor,1);gl.uniform1f(pg.u.textured,0);gl.uniform1f(pg.u.cutoff,0);gl.uniform1f(pg.u.chosen,0);
+    gl.activeTexture(gl.TEXTURE4);gl.bindTexture(gl.TEXTURE_2D,probeTextures.none);gl.uniform1i(pg.u.detailMap,4);
+    gl.uniform1f(pg.u.useDetail,0);gl.uniform1f(pg.u.isFloor,1);gl.uniform1f(pg.u.textured,0);gl.uniform1f(pg.u.cutoff,0);gl.uniform1f(pg.u.chosen,0);
     if(cam.phi>-.03)issue(floorMesh,pg);
     gl.uniform1f(pg.u.isFloor,0);
     const translucent=state.mode==="model"?gpu.filter(part=>{const mat=materials[part.src.mat];return mat.opacity<.995||mat.textureAlpha==="blend";}):[];
@@ -663,13 +740,16 @@
       const mat=materials[part.src.mat];if(translucentSet.has(part)){gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);}
       bindMaterial(pg,mat);
       gl.uniform1f(pg.u.roughness,mat.roughness);gl.uniform1f(pg.u.metalness,mat.metalness);gl.uniform1f(pg.u.opacity,mat.opacity);
+      const detail=part.src.uvs&&mat.surfaceTexture;
+      gl.activeTexture(gl.TEXTURE4);gl.bindTexture(gl.TEXTURE_2D,detail||probeTextures.none);
+      gl.uniform1f(pg.u.useDetail,detail?1:0);gl.uniform1f(pg.u.sourceRough,mat.sourceRoughness);gl.uniform1f(pg.u.fresnel0,mat.fresnel0);gl.uniform1f(pg.u.specularLevel,mat.specularLevel);
       gl.uniform1f(pg.u.owner,part.src.group==="tall"?0:part.src.group==="short"?1:2);
-      const probe=mat.roleName==="glass"&&reflections?.[part.src.group];
+      const probe=(mat.roleName==="glass"||mat.metalness>.1)&&reflections?.[part.src.group];
       gl.activeTexture(gl.TEXTURE3);gl.bindTexture(gl.TEXTURE_2D,probe?probeTextures[part.src.group]:probeTextures.none);
-      gl.uniform1f(pg.u.useProbe,probe?1:0);gl.uniform3fv(pg.u.probeCenter,probe?probe.center:[0,0,0]);
+      gl.uniform1f(pg.u.probeLodScale,probe?probe.width*.125:0);gl.uniform1f(pg.u.useProbe,probe?1:0);gl.uniform3fv(pg.u.probeCenter,probe?probe.center:[0,0,0]);
       gl.uniform1f(pg.u.material,ROLES[mat.roleName]);gl.uniform3fv(pg.u.base,mat.color);
       gl.uniform1f(pg.u.coatedGlass,mat.architecturalCoating?1:0);
-      gl.uniform1f(pg.u.textured,mat.loaded?1:0);gl.uniform1f(pg.u.chosen,part.src.group===state.selected?1:0);
+      gl.uniform1f(pg.u.textured,mat.loaded&&part.src.uvs?1:0);gl.uniform1f(pg.u.chosen,part.src.group===state.selected?1:0);
       if(translucentSet.has(part)&&mat.roleName==="glass"&&state.qualityEffective!=="low"){
         // An FBX part can contain both sides of a tower. Composite the far panes first.
         gl.enable(gl.CULL_FACE);gl.cullFace(gl.FRONT);issue(part,pg);
@@ -829,7 +909,7 @@
     function end(ev,cancel){
       if(!pointerPositions.has(ev.pointerId))return;
       pointerPositions.delete(ev.pointerId);
-      if(!cancel&&gesture?.canPick&&!markedTool()&&dragDistance<5){
+      if(!cancel&&gesture?.canPick&&state.tool!=="material-picker"&&!markedTool()&&dragDistance<5){
         const [x,y]=local(ev);setSelection(pick(x,y));
       }
       if(pointerPositions.size&&gesture?.kind==="pinch"){
@@ -838,7 +918,7 @@
     }
     canvas.addEventListener("pointerup",ev=>end(ev,false));canvas.addEventListener("pointercancel",ev=>end(ev,true));
     canvas.addEventListener("lostpointercapture",ev=>end(ev,true));canvas.addEventListener("pointerleave",ev=>{if(gesture?.kind==="reserved")end(ev,true);});
-    canvas.addEventListener("dblclick",ev=>{if(markedTool()||!cameraControl)return;const [x,y]=local(ev),g=pick(x,y);if(g)focus(g);else setPreset("overview");});
+    canvas.addEventListener("dblclick",ev=>{if(markedTool()||state.tool==="material-picker"||!cameraControl)return;const [x,y]=local(ev),g=pick(x,y);if(g)focus(g);else setPreset("overview");});
   }
   function resize() {
     const r=canvas.getBoundingClientRect();if(r.width<1||r.height<1)return;
@@ -879,12 +959,19 @@
       materialLookup.set(String(mat.id??i),i);
       mat.architecturalCoating=!!reflections&&mat.roleName==="glass"&&["Glass_Base","Стекло - Прозрачное"].includes(mat.name);
       mat.roughness=clamp(Number(mat.roughness??({glass:.18,metal:.27,wood:.59,stone:.64,foliage:.77,ground:.83,paving:.75}[mat.roleName])),0,1);
+      mat.sourceRoughness=mat.roughness;
+      const spec=mat.sourceReflection;
+      mat.specularLevel=Array.isArray(spec)&&spec.length===3?clamp(.2126*spec[0]+.7152*spec[1]+.0722*spec[2],0,1):1;
+      const ior=Number(mat.ior);
+      mat.fresnel0=Number.isFinite(ior)&&ior>=1&&ior<=5?((ior-1)/(ior+1))**2:-1;
       mat.metalness=clamp(Number(mat.metalness??(mat.roleName==="metal"?.80:mat.roleName==="glass"?.16:.02)),0,1);
       mat.opacity=clamp(Number(mat.opacity??1),0,1);
       materialDefaults.push({color:[...mat.color],roughness:mat.roughness,metalness:mat.metalness,opacity:mat.opacity});
     }
     baseBounds=blankBounds();for(const group of GROUPS)bounds.set(group,blankBounds());
-    for(const mesh of data.meshes){
+    const bakedAO=window.ProVisionAO;
+    const aoMeshes=bakedAO?.sourceHash&&bakedAO.sourceHash===data.metadata?.sourceSHA256&&bakedAO.meshes?.length===data.meshes.length?bakedAO.meshes:null;
+    for(const [sourceIndex,mesh] of data.meshes.entries()){
       const positions=decode(mesh.positions,Float32Array),indices=decode(mesh.indices,Uint32Array);
       if(!positions||!indices)continue;
       const group=typeof mesh.group==="string"&&mesh.group.trim()?mesh.group:"site";
@@ -893,7 +980,8 @@
       if(supplied?.min?.length===3&&supplied.max?.length===3&&supplied.min.every((a,i)=>Number.isFinite(a)&&Number.isFinite(supplied.max[i])&&a<=supplied.max[i]))union(partBounds,supplied);
       else for(let i=0;i<positions.length;i+=3)for(let k=0;k<3;k++){partBounds.min[k]=Math.min(partBounds.min[k],positions[i+k]);partBounds.max[k]=Math.max(partBounds.max[k],positions[i+k]);}
       union(bounds.get(group),partBounds);
-      meshes.push({name:mesh.name,group,bounds:partBounds,mat:sourceMaterials.get(mesh.material)??0,positions,normals:decode(mesh.normals,Float32Array),
+      const visibility=aoMeshes?.[sourceIndex],ao=visibility instanceof Uint8Array&&visibility.length===positions.length/3?visibility:null;
+      meshes.push({name:mesh.name,group,ao,bounds:partBounds,mat:sourceMaterials.get(mesh.material)??0,positions,normals:decode(mesh.normals,Float32Array),
         indices,edges:decode(mesh.edges,Uint32Array),uvs:decode(mesh.uvs,Float32Array)});
     }
     for(const part of meshes)meshDefaults.push(part.mat);
@@ -993,7 +1081,7 @@
       if(modern)modern.setQuality(state.qualityEffective);
       if(gl&&shadow&&!lost){
         gl.deleteFramebuffer(shadow.fb);gl.deleteTexture(shadow.tex);gl.deleteRenderbuffer(shadow.dep);
-        shadow=makeShadow();shadowDirty=true;for(const mat of materials){gl.deleteTexture(mat.tex);makeTexture(mat);}
+        shadow=makeShadow();shadowDirty=true;for(const mat of materials){gl.deleteTexture(mat.tex);if(mat.surfaceTexture)gl.deleteTexture(mat.surfaceTexture);makeTexture(mat);}
       }
       if(canvas)resize();
     }
@@ -1024,7 +1112,7 @@
           if(!window.ProVisionWebGPU)throw new Error("Модуль WebGPU недоступен.");
           modernDevice=await window.ProVisionWebGPU.prepare(state.qualityEffective);makeLightMatrix();
           modernDevice.pushErrorScope("validation");
-          modern=await window.ProVisionWebGPU.create(modernDevice,{meshes,materials,floor:floorGeometry(),textureAlphaMode},state.qualityEffective,requestRender,
+          modern=await window.ProVisionWebGPU.create(modernDevice,{meshes,materials,floor:floorGeometry(),textureAlphaMode,loadSurfaceMap,linearProbePixels},state.qualityEffective,requestRender,
             message=>{if(state.backend==="webgpu")recoverWebGPU(message);});
           const error=await modernDevice.popErrorScope();if(error)throw Error(error.message);
           captured=true;modern.attach(canvas);state.backend="webgpu";

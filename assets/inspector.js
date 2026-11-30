@@ -9,7 +9,9 @@
   const projections = {orthographic:"Ортография", perspective:"Перспектива", "two-point":"Двухточечная перспектива"};
   const own = (object,key) => Object.prototype.hasOwnProperty.call(object,key);
   let materials = {}, assignments = {}, cameras = [], user = null, applied = "";
-  let ui = null, localKey = "", picking = false, pickPointer = null, savedListKey = "";
+  let ui = null, localKey = "", picking = null, previousTool = null, pickPointer = null, savedListKey = "";
+  let returnToDrawer = false;
+  const pickContacts = new Set();
   let deferredState = null;
   const localAuthor = {id:"local",name:"На этом устройстве"};
   function currentLocalAuthor() {
@@ -132,36 +134,76 @@
     const name=viewer().getMaterials().find(m=>String(m.id)===String(id))?.name;
     ui.assigned.textContent=name?"Назначен: "+name:"";
   }
-  function setPicking(value) {
-    picking=value; pickPointer=null;
-    ui.pick.setAttribute("aria-pressed",String(value)); ui.canvas.classList.toggle("pv-ins-pick",value);
-    if(value) {viewer().setTool("orbit");status("mat","Щёлкните по поверхности объекта.");}
-    else status("mat","");
+  function setPicking(mode,reopen=true) {
+    const activeTool=viewer().getState().tool;
+    if(mode && !picking) previousTool=activeTool;
+    const drawer=document.getElementById("inspector-toggle");
+    const mobileDrawer=window.matchMedia("(max-width: 800px)").matches;
+    if(mode && !picking && mobileDrawer && drawer?.getAttribute("aria-expanded")==="true"){
+      returnToDrawer=true;drawer.click();
+    }
+    picking=mode;
+    pickPointer=null;pickContacts.clear();
+    ui.pick.setAttribute("aria-pressed",String(mode==="object"));
+    ui.materialPicker.setAttribute("aria-pressed",String(mode==="material"));
+    ui.canvas.classList.toggle("pv-ins-pick",!!mode);
+    ui.cancelPick.hidden=!mode||!returnToDrawer;
+    status("mat",mode==="object"?"Нажмите на поверхность объекта. Escape — отменить.":"");
+    ui.pickStatus.textContent=mode==="material"?"Нажмите на поверхность модели. Чтобы повернуть вид, потяните. Escape — отменить.":"";
+    if(mode) window.dispatchEvent(new CustomEvent("provision:tool",{detail:"material-picker"}));
+    else {
+      if(activeTool==="material-picker") window.dispatchEvent(new CustomEvent("provision:tool",{detail:previousTool||"orbit"}));
+      previousTool=null;
+      if(returnToDrawer && reopen && mobileDrawer && drawer?.getAttribute("aria-expanded")==="false")drawer.click();
+      returnToDrawer=false;
+    }
   }
   function configurePicking() {
     const canvas=ui.canvas;
     canvas.addEventListener("pointerdown",e=>{
-      if(!picking || e.button!==0 || !e.isPrimary) return;
-      e.preventDefault();e.stopImmediatePropagation();
-      pickPointer={id:e.pointerId,x:e.clientX,y:e.clientY};
-      try{canvas.setPointerCapture(e.pointerId);}catch(_){}
+      if(!picking)return;
+      pickContacts.add(e.pointerId);
+      if(pickContacts.size!==1 || !e.isPrimary || e.button!==0 || e.shiftKey){pickPointer=null;return;}
+      pickPointer={id:e.pointerId,x:e.clientX,y:e.clientY,limit:e.pointerType==="touch"?7:4};
+      try{canvas.setPointerCapture(e.pointerId);}catch{pickPointer=null;}
     },true);
     canvas.addEventListener("pointermove",e=>{
-      if(picking && pickPointer?.id===e.pointerId)e.stopImmediatePropagation();
+      if(pickPointer?.id!==e.pointerId)return;
+      if(e.buttons!==1||e.shiftKey||Math.hypot(e.clientX-pickPointer.x,e.clientY-pickPointer.y)>=pickPointer.limit)pickPointer=null;
     },true);
     canvas.addEventListener("pointerup",e=>{
-      if(!picking||pickPointer?.id!==e.pointerId)return;
-      e.preventDefault();e.stopImmediatePropagation();
-      const start=pickPointer;pickPointer=null;
-      if(Math.hypot(e.clientX-start.x,e.clientY-start.y)>9)return;
-      const rect=canvas.getBoundingClientRect(), hit=viewer().hitTest(e.clientX-rect.left,e.clientY-rect.top);
-      if(!hit||hit.meshIndex==null){status("mat","Здесь нет поверхности объекта.");return;}
-      ui.mesh.value=String(hit.meshIndex);updateAssigned();setPicking(false);
-      status("mat","Выбран объект «"+(model().meshes[hit.meshIndex]?.name||String(hit.meshIndex+1))+"».");
+      pickContacts.delete(e.pointerId);
+      if(!picking || pickPointer?.id!==e.pointerId)return;
+      const start=pickPointer, mode=picking; pickPointer=null;
+      if(e.shiftKey || Math.hypot(e.clientX-start.x,e.clientY-start.y)>=start.limit)return;
+      const rect=canvas.getBoundingClientRect();
+      const hit=viewer().hitTest(e.clientX-rect.left,e.clientY-rect.top);
+      const material=hit && viewer().getMaterials().find(m=>String(m.id)===String(hit.materialId));
+      if(hit?.meshIndex==null || (mode==="material" && !material)){
+        if(mode==="material")ui.pickStatus.textContent="Здесь нет материала. Нажмите на поверхность модели.";
+        else status("mat","Здесь нет поверхности объекта.");
+        return;
+      }
+      // The viewer and markup must finish this same pointerup in picker mode.
+      setTimeout(()=>{
+        if(picking!==mode || viewer().getState().tool!=="material-picker")return;
+        setPicking(null);
+        ui.mesh.value=String(hit.meshIndex);updateAssigned();
+        if(mode==="material"){
+          ui.material.value=String(material.id);updateMaterial();
+          ui.pickStatus.textContent="Выбран материал «"+material.name+"».";
+        }else status("mat","Выбран объект «"+(model().meshes[hit.meshIndex]?.name||String(hit.meshIndex+1))+"».");
+      },0);
     },true);
-    canvas.addEventListener("pointercancel",()=>{pickPointer=null;},true);
-    document.addEventListener("keydown",e=>{if(picking&&e.key==="Escape"){setPicking(false);e.preventDefault();}});
-    new MutationObserver(()=>{if(ui.pbrPanel.hidden && picking)setPicking(false);}).observe(ui.pbrPanel,{attributes:true,attributeFilter:["hidden"]});
+    for(const name of ["pointercancel","lostpointercapture"])canvas.addEventListener(name,e=>{
+      pickContacts.delete(e.pointerId);if(pickPointer?.id===e.pointerId)pickPointer=null;
+    },true);
+    window.addEventListener("blur",()=>{pickPointer=null;pickContacts.clear();});
+    document.addEventListener("keydown",e=>{
+      if(picking&&e.key==="Escape"){setPicking(null);e.preventDefault();e.stopImmediatePropagation();}
+    },true);
+    new MutationObserver(()=>{if(ui.pbrPanel.hidden&&picking)setPicking(null,false);}).observe(ui.pbrPanel,{attributes:true,attributeFilter:["hidden"]});
+    new MutationObserver(()=>{if(picking&&viewer().getState().tool!=="material-picker")setPicking(null,false);}).observe(canvas,{attributes:true,attributeFilter:["data-tool"]});
   }
   function renderCameras() {
     if(!ui)return;
@@ -220,6 +262,13 @@
     const glass=catalog.find(m=>m.role==="glass");
     if(glass)material.value=String(glass.id);
     field(style,"Материал",material);
+    const materialPicker=button("pv-material-picker","Пипетка материала");
+    materialPicker.insertAdjacentHTML("afterbegin",'<svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="m14.5 5.5 3-3a2.8 2.8 0 0 1 4 4l-3 3m-6-5 7 7m-4.9-4.9-10 10-.8 3.8 3.8-.8 10-10"/></svg>');
+    materialPicker.setAttribute("aria-pressed","false");style.append(materialPicker);
+    const pickStatus=statusField(style);pickStatus.id="pv-material-pick-status";
+    materialPicker.setAttribute("aria-describedby",pickStatus.id);
+    const cancelPick=button("pv-cancel-pick","Отменить выбор");cancelPick.hidden=true;
+    canvas.parentElement.append(cancelPick);cancelPick.addEventListener("click",()=>setPicking(null));
     const color=element("input");color.type="color";color.id="pv-color";color.setAttribute("aria-label","Базовый цвет");
     const hex=element("span","pv-ins-hex"), chip=element("div","pv-ins-swatch");
     const colorLabel=element("label","pv-ins-label","Базовый цвет");colorLabel.htmlFor=color.id;
@@ -243,11 +292,12 @@
     const name=element("input","pv-ins-name");name.id="pv-camera-name";name.type="text";name.placeholder="Например, северный фасад";name.maxLength=120;name.required=true;
     field(form,"Название вида",name);const save=button("pv-save","Сохранить текущий вид","pv-ins-button pv-ins-primary");save.type="submit";
     form.append(save);library.append(form);const camStatus=statusField(library),saved=element("div","pv-ins-saved");library.append(saved);
-    ui={pbrPanel,cameraPanel,canvas,material,color,hex,rough,metal,opacity,mesh,assigned,pick,assign,matStatus,projection,fov,shift,camStatus,saved,name};
-    material.addEventListener("change",()=>{updateMaterial();status("mat","");});
+    ui={pbrPanel,cameraPanel,canvas,material,materialPicker,pickStatus,cancelPick,color,hex,rough,metal,opacity,mesh,assigned,pick,assign,matStatus,projection,fov,shift,camStatus,saved,name};
+    material.addEventListener("change",()=>{if(picking)setPicking(null);updateMaterial();status("mat","");ui.pickStatus.textContent="";});
+    materialPicker.addEventListener("click",()=>setPicking(picking==="material"?null:"material"));
     connectMaterial(color,"color",()=>color.value);connectMaterial(rough.input,"roughness",()=>Number(rough.input.value)/100);connectMaterial(metal.input,"metalness",()=>Number(metal.input.value)/100);
     connectMaterial(opacity.input,"opacity",()=>Number(opacity.input.value)/100);
-    mesh.addEventListener("change",updateAssigned);pick.addEventListener("click",()=>setPicking(!picking));configurePicking();
+    mesh.addEventListener("change",updateAssigned);pick.addEventListener("click",()=>setPicking(picking==="object"?null:"object"));configurePicking();
     assign.addEventListener("click",()=>{const mat=selectedMaterial();if(mat)commit({kind:"assign",meshIndex:Number(mesh.value),materialId:mat.id},"mat","Материал назначен.");});
     projection.addEventListener("change",()=>{viewer().setProjection(projection.value);syncCamera();});
     fov.input.addEventListener("input",()=>viewer().setFov(Number(fov.input.value)));

@@ -58,6 +58,9 @@
     const ramenkiHash='4568d3380db1d88df495d621df3dcae1904ceee9161e4a2c5551279652fdb901';
     const lighting=[load('assets/sky.js')];
     const meta=window.RAMENKI_MODEL?.metadata;
+    if(meta?.sourceSHA256==='4badb3d999cd0206196f08617804687755f75216c6a9e1d55b7b1326e9189101'){
+      lighting.push(load('assets/ramenki-ambient.js').catch(()=>{}));
+    }
     if(meta?.reflectionProbes || meta?.sourceSHA256===ramenkiHash){
       lighting.push(load('assets/reflection-probes.js').catch(()=>{}));
     }

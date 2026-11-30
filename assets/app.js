@@ -37,6 +37,7 @@
       el('nav-wheel').textContent=drawing?'Толщина отрезка':'Масштаб';
     }
   }
+  addEventListener('provision:tool', e=>tool(e.detail));
   all('button[data-tool]').forEach(b=>b.onclick=()=>tool(b.dataset.tool));
   all('[data-mode]').forEach(b=>b.onclick=()=>view.setMode(b.dataset.mode));
   all('[data-group]').forEach(b=>b.onclick=()=>view.focus(b.dataset.group));

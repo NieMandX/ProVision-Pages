@@ -7,7 +7,7 @@ struct Globals {
   back: vec4f, view: vec4f, footA: vec4f, footB: vec4f, towerA: vec4f,
   halfA: vec4f, towerB: vec4f, halfB: vec4f, axis: vec4f,
   cameraRight: vec4f, cameraUp: vec4f, skyView: vec4f, solar: vec4f,
-  probeA: vec4f, probeB: vec4f, gains: vec4f
+  probeA: vec4f, probeB: vec4f, gains: vec4f, irradianceGain: vec4f
 };
 struct Item { color: vec4f, props: vec4f, flags: vec4f, line: vec4f, optics: vec4f };
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -18,6 +18,16 @@ struct Item { color: vec4f, props: vec4f, flags: vec4f, line: vec4f, optics: vec
 @group(1) @binding(0) var<uniform> item: Item;
 @group(1) @binding(1) var albedo: texture_2d<f32>;
 @group(1) @binding(2) var sampleColor: sampler;
+@group(1) @binding(3) var detailMap: texture_2d<f32>;
+fn toLinear(c:vec3f)->vec3f{return select(c/12.92,pow((max(c,vec3f(0))+.055)/1.055,vec3f(2.4)),c>=vec3f(.04045));}
+fn toDisplay(value:vec3f)->vec3f{let c=max(value,vec3f(0));return select(12.92*c,1.055*pow(c,vec3f(1./2.4))-.055,c>=vec3f(.0031308));}
+fn mappedNormal(n:vec3f,xy:vec2f,dx:vec3f,dy:vec3f,ux:vec2f,uy:vec2f)->vec3f{
+  let det=ux.x*uy.y-ux.y*uy.x;var t=(dx*uy.y-dy*ux.y)*sign(det);t-=n*dot(n,t);
+  if(abs(det)>1e-12&&dot(t,t)>1e-12){
+    t=normalize(t);var b=cross(n,t);b*=sign(dot(b,(dy*ux.x-dx*uy.x)*sign(det)));
+    return normalize(t*xy.x+b*xy.y+n*sqrt(max(0.,1.-dot(xy,xy))));
+  }return n;
+}
 @group(2) @binding(0) var shadowMap: texture_depth_2d;
 @group(2) @binding(1) var shadowSampler: sampler_comparison;
 fn skyDirection(pixel:vec2f)->vec3f {
@@ -45,10 +55,10 @@ fn backdrop(pixel:vec2f)->vec3f{return skyWithSun(skyDirection(pixel));}
 }
 @fragment fn skyFrag(@builtin(position) pixel:vec4f)->@location(0) vec4f{return vec4f(backdrop(pixel.xy),1);}
 struct Out { @builtin(position) position: vec4f, @location(0) world: vec3f, @location(1) normal: vec3f,
-  @location(2) tex: vec2f, @location(3) shadow: vec3f };
+  @location(2) tex: vec2f, @location(3) shadow: vec3f, @location(4) visibility:f32 };
 fn clip(p: vec4f) -> vec4f {return vec4f(p.xy,(p.z+p.w)*.5,p.w);}
-@vertex fn solid(@location(0) p:vec3f,@location(1) n:vec3f,@location(2) uv:vec2f)->Out {
-  var o:Out; o.position=clip(g.vp*vec4f(p,1));o.world=p;o.normal=n;o.tex=uv;
+@vertex fn solid(@location(0) p:vec3f,@location(1) normalVisibility:vec4f,@location(2) uv:vec2f)->Out {
+  var o:Out; o.position=clip(g.vp*vec4f(p,1));o.world=p;o.normal=normalVisibility.xyz;o.visibility=normalVisibility.w;o.tex=uv;
   let light=g.light*vec4f(p,1);o.shadow=vec3f(light.x*.5+.5,.5-light.y*.5,light.z*.5+.5);return o;
 }
 struct ShadowVertex { @builtin(position) position: vec4f,@location(0) uv:vec2f };
@@ -70,31 +80,29 @@ fn towerInterval(p:vec3f,ray:vec3f,c:vec3f,h:vec3f)->vec2f {
   let t0=min(l,hi);let t1=max(l,hi);let enter=max(max(t0.x,t0.y),t0.z);let exit=min(min(t1.x,t1.y),t1.z);
   if(exit<=max(enter,.015)||enter<=.015){return vec2f(-1.);}return vec2f(enter,exit);
 }
-fn reflectionEnvironment(p:vec3f,ray:vec3f,owner:f32)->vec3f {
+fn reflectionEnvironment(p:vec3f,ray:vec3f,owner:f32,lod:f32)->vec3f {
   var env=mix(vec3f(.40,.43,.40),vec3f(.64,.76,.83),smoothstep(-.43,.37,ray.y));
-  if(g.skyView.y>.5){env=skyWithSun(ray);}
+  if(g.skyView.y>.5){env=skyRadianceColor(ray);}
+  env=toLinear(env);
   if(owner>1.5){return env;}
   let tall=owner<.5;let otherC=select(g.towerA.xyz,g.towerB.xyz,tall);let otherH=select(g.halfA.xyz,g.halfB.xyz,tall);
-  let hit=towerInterval(p,ray,otherC,otherH);let hasProbe=select(g.axis.w,g.axis.z,tall)>.5;
-  if(!hasProbe){
-    if(hit.x>0.){env*=vec3f(.66,.72,.78);}
-    return env;
-  }
+  if(select(g.axis.w,g.axis.z,tall)<.5){return env;}
+  let hit=towerInterval(p,ray,otherC,otherH);
   let probe=select(g.probeB,g.probeA,tall);var distance=hit.x;
   if(ray.y<-.0001){let ground=(probe.w-p.y)/ray.y;if(ground>.015&&(distance<0.||ground<distance)){distance=ground;}}
   if(distance<=0.){return env;}
   let uv=sphereUV(normalize(p+ray*distance-probe.xyz));var subject:vec4f;
-  if(tall){subject=textureSampleLevel(probeMapA,skySampler,uv,0.);}else{subject=textureSampleLevel(probeMapB,skySampler,uv,0.);}
-  return env*(1.-subject.a)+subject.rgb*g.gains.z;
+  if(tall){subject=textureSampleLevel(probeMapA,skySampler,uv,lod);}else{subject=textureSampleLevel(probeMapB,skySampler,uv,lod);}
+  return env*(1.-subject.a)+subject.rgb*dot(vec2f(.8,.2),g.irradianceGain.xy);
 }
 fn roughEnvironment(p:vec3f,r:vec3f,owner:f32,rough:f32)->vec3f {
-  let central=reflectionEnvironment(p,r,owner);
+  let lod=log2(1.+rough*rough*.125*f32(textureDimensions(probeMapA,0).x));let central=reflectionEnvironment(p,r,owner,lod);
   if(rough<=select(.28,.085,g.view.z>.5)){return central;}
   let axis=select(vec3f(0,1,0),vec3f(1,0,0),abs(r.y)>=.95);
-  let t=normalize(cross(r,axis));let b=cross(r,t);let spread=rough*rough*.48;
-  let lateral=reflectionEnvironment(p,normalize(r+t*spread),owner)+reflectionEnvironment(p,normalize(r-t*spread),owner);
+  let t=normalize(cross(r,axis));let b=cross(r,t);let spread=rough*rough*.72;
+  let lateral=reflectionEnvironment(p,normalize(r+t*spread),owner,lod)+reflectionEnvironment(p,normalize(r-t*spread),owner,lod);
   if(g.view.z<.5){return central*.5+lateral*.25;}
-  return central*.4+.15*(lateral+reflectionEnvironment(p,normalize(r+b*spread),owner)+reflectionEnvironment(p,normalize(r-b*spread),owner));
+  return central*.4+.15*(lateral+reflectionEnvironment(p,normalize(r+b*spread),owner,lod)+reflectionEnvironment(p,normalize(r-b*spread),owner,lod));
 }
 // Trowbridge–Reitz microfacet reflectance with Schlick Fresnel and Smith masking.
 fn ggx(n:vec3f,v:vec3f,l:vec3f,rough:f32,f0:vec3f)->vec3f {
@@ -104,13 +112,17 @@ fn ggx(n:vec3f,v:vec3f,l:vec3f,rough:f32,f0:vec3f)->vec3f {
   let f=f0+(vec3f(1)-f0)*pow(1.-max(dot(v,h),0.),5.);return min(vec3f(.8),f*(d*vis/(4.*nV*max(nL,.001))))*nL;
 }
 @fragment fn photograph(i:Out,@builtin(front_facing) front:bool)->@location(0) vec4f {
-  let tex=textureSample(albedo,sampleColor,i.tex);if(tex.a<item.flags.y){discard;}
-  let n=normalize(select(-i.normal,i.normal,front));let v=select(g.eyeAxis.xyz,normalize(g.eye.xyz-i.world),g.eyeAxis.w>.5);
+  let tex=textureSample(albedo,sampleColor,i.tex);var detail=vec4f(.5,.5,item.props.y,1.);
+  var n=normalize(select(-i.normal,i.normal,front));
+  if(item.optics.y>.5&&g.back.w<.5){detail=textureSample(detailMap,sampleColor,i.tex);
+    n=mappedNormal(n,(detail.rg*255.-128.)/127.,dpdx(i.world),dpdy(i.world),dpdx(i.tex),dpdy(i.tex));}
+  if(tex.a<item.flags.y){discard;}
+  let v=select(g.eyeAxis.xyz,normalize(g.eye.xyz-i.world),g.eyeAxis.w>.5);
   let skyOn=g.skyView.y>.5;
   let sunPower=select(1.,g.solar.w,skyOn);
   let skyGain=g.gains.x;let sunGain=g.gains.y;
   let sunlight=select(vec3f(1.),g.solar.rgb,skyOn);
-  let lit=max(dot(n,g.sun.xyz),0.);let sh=shadows(i.shadow,n,item.flags.x);let rough=clamp(item.props.y,.045,.99);let metal=item.props.z;
+  let lit=max(dot(n,g.sun.xyz),0.);let sh=shadows(i.shadow,n,item.flags.x);let rough=clamp(item.props.y+select(0.,detail.b-item.optics.z,item.optics.y>.5),.045,.99);let metal=item.props.z;
   if(item.flags.x>.5){
     let shade=(1.-sh)*.092*sunGain+max(contact(i.world,g.footA),contact(i.world,g.footB))*.085*skyGain;
     var col=g.back.rgb;if(skyOn){col=backdrop(i.position.xy);}col-=shade*vec3f(1.03,.99,.91);
@@ -122,31 +134,36 @@ fn ggx(n:vec3f,v:vec3f,l:vec3f,rough:f32,f0:vec3f)->vec3f {
   let mode=g.back.w;let hemi=clamp(.5+.5*n.y,0.,1.);
   let illumination=max(0.,(.73+.095*hemi)*skyGain+(.225*lit*sunPower*(.48+.52*sh)-.045*(1.-sh))*sunGain);
   if(mode>1.5){return vec4f(mix(vec3f(.925,.929,.908),vec3f(.79,.81,.79),(.35-.25*n.y)*(1.-.18*lit)),1);}
-  var color=item.color.rgb;var coverage=item.color.a;let reflected=reflect(-v,n);let facing=abs(dot(n,v));let fres=pow(1.-facing,3.);
-  var env=mix(vec3f(.46,.464,.424),vec3f(.67,.767,.815),smoothstep(-.51,.40,reflected.y))*(.73+.32*clamp(dot(reflected,normalize(vec3f(.78,.12,-.54)))*.59+.46,0.,1.));
-  if(skyOn){env=mix(skyRadianceColor(reflected),skyRadianceColor(n),rough*.34);}
+  var color=item.color.rgb;var coverage=item.color.a;let reflected=reflect(-v,n);let facing=abs(dot(n,v));
   if(mode>.5){color=mix(vec3f(.82,.81,.775),vec3f(.91,.90,.853),hemi*.6+.2)*illumination+vec3f(.018,.015,.009)*lit*sunGain;}
   else if(item.props.x<.5){
     var body=color*vec3f(.36,.46,.52)*(.84+.16*hemi)*g.gains.z;
     if(item.props.w>.5){body*=mix(vec3f(1),tex.rgb,.18);}
     let optical=roughEnvironment(i.world,reflected,item.flags.z,rough);
-    // Four interfaces. The identified facade uses a coated approximation with 24% exterior reflectance at normal incidence.
-    let coated=item.optics.x>.5;let f0=select(.04,.07317073,coated);
-    let single=f0+(1.-f0)*pow(1.-min(1.,facing),5.);let panes=4.*single/(1.+3.*single);
+    let f0=select(select(.04,.07317073,item.optics.x>.5),item.optics.w,item.optics.w>=0.);
+    let single=f0+(1.-f0)*pow(1.-min(1.,facing),5.);let panes=select(4.*single/(1.+3.*single),single,item.optics.w>=0.);
     let reflectedWeight=clamp((panes+.10*metal*(1.-panes))*(1.-.18*rough),0.,.985)*smoothstep(0.,.06,item.color.a);
     let transmittedWeight=(1.-reflectedWeight)*item.color.a;
     coverage=reflectedWeight+transmittedWeight;
-    if(coated){
-      let linear=(reflectedWeight*pow(max(optical,vec3f(0)),vec3f(2.2))+transmittedWeight*pow(max(body,vec3f(0)),vec3f(2.2)))/max(.00001,coverage);
-      color=pow(linear,vec3f(1./2.2));
-    }else{color=(reflectedWeight*optical+transmittedWeight*body)/max(.00001,coverage);}
-    color+=ggx(n,v,g.sun.xyz,rough,vec3f(.04))*.20*sh*sunPower*sunlight*sunGain;
+    let energy=(reflectedWeight*optical+transmittedWeight*toLinear(body))/max(.00001,coverage);
+    color=toDisplay(energy+ggx(n,v,g.sun.xyz,rough,vec3f(f0))*.36*sh*sunPower*sunlight*g.irradianceGain.y);
   }else{
-    if(item.props.w>.5){color=mix(color,tex.rgb,select(.70,.93,item.props.x==4.));}
-    let pigment=color;color=mix(color*illumination,env*mix(vec3f(1.),pigment,.53),metal*(.34+.40*(1.-rough)));
-    color+=ggx(n,v,g.sun.xyz,rough,mix(vec3f(.04),pigment,metal))*(.34+.30*sh)*sunPower*sunlight*sunGain+.015*fres*(1.-rough)*skyGain;
+    let pigment=toLinear(color)*toLinear(tex.rgb);
+    let spec=item.optics.x*detail.a;let spec0=mix(vec3f(select(.04,item.optics.w,item.optics.w>=0.)*spec),pigment,metal);
+    let up=normalize(vec3f(n.x,.55+max(n.y,0.),n.z));
+    var ambient=vec3f(.36+.20*hemi)*g.irradianceGain.x;
+    if(skyOn){ambient=(vec3f(.15+.06*hemi)*g.irradianceGain.x+.60*toLinear(skyRadianceColor(up)))*(.83+.17*hemi);}
+    let direct=sunlight*(.83*lit*sh*sunPower*g.irradianceGain.y);
+    let indirectVisibility=mix(.45,1.,i.visibility);
+    var energy=pigment*(1.-metal)*(vec3f(1.)-spec0)*(ambient*indirectVisibility+direct);
+    let reflectance=spec0+(max(vec3f((1.-rough)*mix(spec,1.,metal)),spec0)-spec0)*pow(1.-min(facing,1.),5.);
+    var env:vec3f;
+    if(metal>.1){env=roughEnvironment(i.world,reflected,item.flags.z,rough);}
+    else{env=reflectionEnvironment(i.world,normalize(mix(reflected,up,rough*rough*.58)),2.,0.);}
+    energy+=env*reflectance+ggx(n,v,g.sun.xyz,rough,spec0)*sh*sunPower*g.irradianceGain.y*sunlight;
+    color=toDisplay(energy);
   }
-  if(skyOn&&(mode>.5||item.props.x>=.5)){color*=mix(vec3f(1),sunlight,.22*lit*sunPower*sunGain);}
+  if(skyOn&&mode>.5){color*=mix(vec3f(1),sunlight,.22*lit*sunPower*sunGain);}
   if(item.flags.w>.5){color=mix(color,vec3f(.77,.35,.22),.12+.18*pow(1.-facing,2.7));}
   return vec4f(clamp(color,vec3f(0),vec3f(1)),select(coverage*tex.a,1.,mode>.5));
 }
@@ -158,7 +175,7 @@ fn ggx(n:vec3f,v:vec3f,l:vec3f,rough:f32,f0:vec3f)->vec3f {
   const qualities={low:{shadow:1,samples:1,texture:512},medium:{shadow:1024,samples:1,texture:1024},high:{shadow:2048,samples:4,texture:2048}};
   const alphaBlend={color:{srcFactor:"src-alpha",dstFactor:"one-minus-src-alpha",operation:"add"},alpha:{srcFactor:"one",dstFactor:"one-minus-src-alpha",operation:"add"}};
   const meshLayout=[{arrayStride:12,attributes:[{shaderLocation:0,offset:0,format:"float32x3"}]},
-    {arrayStride:12,attributes:[{shaderLocation:1,offset:0,format:"float32x3"}]},{arrayStride:8,attributes:[{shaderLocation:2,offset:0,format:"float32x2"}]}];
+    {arrayStride:16,attributes:[{shaderLocation:1,offset:0,format:"float32x4"}]},{arrayStride:8,attributes:[{shaderLocation:2,offset:0,format:"float32x2"}]}];
   const lineLayout=[meshLayout[0]];
   const shadowLayout=[meshLayout[0],meshLayout[2]];
   async function prepare(quality) {
@@ -178,18 +195,18 @@ fn ggx(n:vec3f,v:vec3f,l:vec3f,rough:f32,f0:vec3f)->vec3f {
       {binding:1,visibility:S.FRAGMENT,texture:{sampleType:"float"}},{binding:2,visibility:S.FRAGMENT,sampler:{type:"filtering"}},
       {binding:3,visibility:S.FRAGMENT,texture:{sampleType:"float"}},{binding:4,visibility:S.FRAGMENT,texture:{sampleType:"float"}}]});
     const objectLayout=device.createBindGroupLayout({entries:[{binding:0,visibility:S.VERTEX|S.FRAGMENT,buffer:{type:"uniform"}},
-      {binding:1,visibility:S.FRAGMENT,texture:{sampleType:"float"}},{binding:2,visibility:S.FRAGMENT,sampler:{type:"filtering"}}]});
+      {binding:1,visibility:S.FRAGMENT,texture:{sampleType:"float"}},{binding:2,visibility:S.FRAGMENT,sampler:{type:"filtering"}},{binding:3,visibility:S.FRAGMENT,texture:{sampleType:"float"}}]});
     const shadowLayoutGroup=device.createBindGroupLayout({entries:[{binding:0,visibility:S.FRAGMENT,texture:{sampleType:"depth"}},{binding:1,visibility:S.FRAGMENT,sampler:{type:"comparison"}}]});
     const scenePipelineLayout=device.createPipelineLayout({bindGroupLayouts:[globals,objectLayout,shadowLayoutGroup]});
     const simplePipelineLayout=device.createPipelineLayout({bindGroupLayouts:[globals,objectLayout]});
     const skyPipelineLayout=device.createPipelineLayout({bindGroupLayouts:[globals]});
-    const uniforms=new Float32Array(108);
+    const uniforms=new Float32Array(112);
     const globalsBuffer=device.createBuffer({size:uniforms.byteLength,usage:U.UNIFORM|U.COPY_DST});
     const sampler=device.createSampler({addressModeU:"repeat",addressModeV:"repeat",magFilter:"linear",minFilter:"linear",mipmapFilter:"linear"});
     const comparison=device.createSampler({compare:"less-equal",minFilter:"linear",magFilter:"linear"});
     const white=device.createTexture({size:[1,1],format:"rgba8unorm",usage:T.TEXTURE_BINDING|T.COPY_DST});
     device.queue.writeTexture({texture:white},new Uint8Array([255,255,255,255]),{bytesPerRow:4},[1,1,1]);const whiteView=white.createView();
-    const skySampler=device.createSampler({addressModeU:"repeat",addressModeV:"clamp-to-edge",minFilter:"linear",magFilter:"linear"});
+    const skySampler=device.createSampler({addressModeU:"repeat",addressModeV:"clamp-to-edge",minFilter:"linear",magFilter:"linear",mipmapFilter:"linear"});
     const envTextures=Array.from({length:3},()=>({tex:null,view:whiteView,source:null,version:null}));
     let globalGroup;
     function bindEnvironment(){globalGroup=device.createBindGroup({layout:globals,entries:[
@@ -199,17 +216,13 @@ fn ggx(n:vec3f,v:vec3f,l:vec3f,rough:f32,f0:vec3f)->vec3f {
     function uploadEnvironment(index,source){
       if(!source?.pixels||!source.width||!source.height||source.pixels.byteLength!==source.width*source.height*4)return false;
       const record=envTextures[index];if(record.source===source&&record.version===source.version)return true;
-      const {width,height}=source;
+      const {width,height}=source,levels=index?1+Math.floor(Math.log2(Math.max(width,height))):1;
       if(!record.tex||record.tex.width!==width||record.tex.height!==height){
-        record.tex?.destroy();record.tex=device.createTexture({label:index?"ProVision reflection probe":"ProVision sky",size:[width,height],format:"rgba8unorm",usage:T.TEXTURE_BINDING|T.COPY_DST});
+        record.tex?.destroy();record.tex=device.createTexture({label:index?"ProVision reflection probe":"ProVision sky",size:[width,height],mipLevelCount:levels,format:"rgba8unorm",usage:T.TEXTURE_BINDING|T.COPY_DST});
         record.view=record.tex.createView();bindEnvironment();
       }
-      let data=source.pixels;
-      if(index){
-        data=new Uint8Array(data);
-        for(let i=0;i<data.length;i+=4){const a=data[i+3]/255;data[i]=Math.round(data[i]*a);data[i+1]=Math.round(data[i+1]*a);data[i+2]=Math.round(data[i+2]*a);}
-      }
-      device.queue.writeTexture({texture:record.tex},data,{bytesPerRow:width*4},[width,height]);record.source=source;record.version=source.version;return true;
+      const data=index?scene.linearProbePixels(source.pixels):source.pixels;
+      uploadMipChain(record.tex,data,width,height,levels);record.source=source;record.version=source.version;return true;
     }
     const gpuTextures=scene.materials.map(()=>({view:whiteView,tex:null,ticket:0}));
     let sampleCount=0,shadowSize=0,shadowTexture,shadowView,shadowGroup,depth,msaa,screenW=0,screenH=0,context=null;
@@ -223,26 +236,36 @@ fn ggx(n:vec3f,v:vec3f,l:vec3f,rough:f32,f0:vec3f)->vec3f {
       const uniform=device.createBuffer({size:80,usage:U.UNIFORM|U.COPY_DST});
       return {uniform,view:null,group:null,cache:new Float32Array(20).fill(NaN)};
     }
-    function materialGroup(binding,view,data){
-      if(binding.view!==view){binding.group=device.createBindGroup({layout:objectLayout,entries:[{binding:0,resource:{buffer:binding.uniform}},{binding:1,resource:view},{binding:2,resource:sampler}]});binding.view=view;}
+    function materialGroup(binding,view,data,detailView=whiteView){
+      if(binding.view!==view||binding.detailView!==detailView){binding.detailView=detailView;binding.group=device.createBindGroup({layout:objectLayout,entries:[{binding:0,resource:{buffer:binding.uniform}},{binding:1,resource:view},{binding:2,resource:sampler},{binding:3,resource:detailView}]});binding.view=view;}
       if(data.some((v,i)=>v!==binding.cache[i])){binding.cache.set(data);device.queue.writeBuffer(binding.uniform,0,binding.cache);}
       return binding.group;
     }
     function part(m){
-      const count=m.positions.length/3,norm=m.normals||new Float32Array(count*3),uv=m.uvs||new Float32Array(count*2);
-      if(!m.normals)for(let i=1;i<norm.length;i+=3)norm[i]=1;
+      const count=m.positions.length/3,norm=new Float32Array(count*4),uv=m.uvs||new Float32Array(count*2);
+      for(let i=0;i<count;i++){
+        const src=i*3,dst=i*4;
+        norm[dst]=m.normals?.[src]??0;norm[dst+1]=m.normals?.[src+1]??1;norm[dst+2]=m.normals?.[src+2]??0;
+        norm[dst+3]=m.ao?m.ao[i]/255:1;
+      }
       return {src:m,pos:makeBuffer(m.positions,U.VERTEX),norm:makeBuffer(norm,U.VERTEX),uv:makeBuffer(uv,U.VERTEX),
         triangles:makeBuffer(m.indices,U.INDEX),edges:m.edges?.length?makeBuffer(m.edges,U.INDEX):null,object:objectBinding()};
     }
     const parts=scene.meshes.map(part),floor=part(scene.floor);
     function writeObject(part,mode,selected) {
       const m=part.src,mat=scene.materials[m.mat],floorFlag=part===floor;
-      const texture=!floorFlag&&gpuTextures[m.mat].tex?gpuTextures[m.mat].view:whiteView;
+      const detail=!floorFlag&&m.uvs&&gpuTextures[m.mat].detailView;
+      const texture=!floorFlag&&m.uvs&&gpuTextures[m.mat].tex?gpuTextures[m.mat].view:whiteView;
       const isSelected=m.group===selected&&selected!=null;
       const line=isSelected?[.67,.295,.19,.70]:[.19,.235,.235,.63];
       const cutoff=texture===whiteView?0:mat.textureAlpha==="mask"?.31:mat.textureAlpha==="blend"?.01:0;
-      const values=new Float32Array([...(!floorFlag?mat.color:[1,1,1]),floorFlag?1:mat.opacity,floorFlag?1:shadeRoles[mat.roleName]??1,floorFlag?.64:mat.roughness,floorFlag?0:mat.metalness,texture===whiteView?0:1,floorFlag?1:0,cutoff,m.group==="tall"?0:m.group==="short"?1:2,isSelected?1:0,...line,mat?.architecturalCoating?1:0,0,0,0]);
-      materialGroup(part.object,texture,values);
+      const values=new Float32Array([
+        ...(!floorFlag?mat.color:[1,1,1]),floorFlag?1:mat.opacity,
+        floorFlag?1:shadeRoles[mat.roleName]??1,floorFlag?.64:mat.roughness,floorFlag?0:mat.metalness,texture===whiteView?0:1,
+        floorFlag?1:0,cutoff,m.group==="tall"?0:m.group==="short"?1:2,isSelected?1:0,...line,
+        mat?.roleName==="glass"?Number(mat.architecturalCoating):mat?.specularLevel??1,detail?1:0,mat?.sourceRoughness??.64,mat?.fresnel0??-1
+      ]);
+      materialGroup(part.object,texture,values,detail||whiteView);
     }
     function pipeline(count,kind) {
       if(kind==="sky")return device.createRenderPipeline({label:"ProVision sky",layout:skyPipelineLayout,
@@ -279,7 +302,34 @@ fn ggx(n:vec3f,v:vec3f,l:vec3f,rough:f32,f0:vec3f)->vec3f {
       }
       record.tex?.destroy();record.tex=texture;record.view=texture.createView();needsShadow=true;onChange();
     }
-    function textures(){scene.materials.forEach((mat,i)=>{if(mat.texture)loadImage(mat,i,qualities[currentQuality].texture).catch(error=>console.warn("ProVision texture",mat.name,error.message));});}
+    function uploadMipChain(texture,data,width,height,levels){
+      for(let level=0;level<levels;level++){
+        device.queue.writeTexture({texture,mipLevel:level},data,{bytesPerRow:width*4},[width,height]);
+        if(level+1===levels)break;
+        const w=Math.max(1,width>>1),h=Math.max(1,height>>1),smaller=new Uint8Array(4*w*h);
+        for(let y=0;y<h;y++)for(let x=0;x<w;x++){
+          const i=(Math.min(height-1,2*y)*width+Math.min(width-1,2*x))*4,j=i+(width>1?4:0),jump=height>1?4*width:0;
+          for(let c=0;c<4;c++)smaller[(y*w+x)*4+c]=Math.round((data[i+c]+data[j+c]+data[i+jump+c]+data[j+jump+c])*.25);
+        }
+        width=w;height=h;data=smaller;
+      }
+    }
+    async function loadDetails(mat,index,limit){
+      const record=gpuTextures[index],ticket=(record.detailTicket||0)+1;record.detailTicket=ticket;
+      const pack=await scene.loadSurfaceMap(mat,Math.min(limit,device.limits.maxTextureDimension2D));
+      if(!pack||!valid||ticket!==record.detailTicket)return;
+      const {width,height,data}=pack;const levels=1+Math.floor(Math.log2(Math.max(width,height)));
+      const detail=device.createTexture({label:"ProVision surface maps",size:[width,height],mipLevelCount:levels,format:"rgba8unorm",usage:T.TEXTURE_BINDING|T.COPY_DST});
+      uploadMipChain(detail,data,width,height,levels);
+      record.detail?.destroy();record.detail=detail;record.detailView=detail.createView();onChange();
+    }
+    function textures(){
+      scene.materials.forEach((mat,i)=>{
+        const limit=qualities[currentQuality].texture;
+        if(mat.texture)loadImage(mat,i,limit).catch(error=>console.warn("ProVision texture",mat.name,error.message));
+        if(mat.normalMap||mat.roughnessMap||mat.reflectionMap)loadDetails(mat,i,limit).catch(error=>console.warn("ProVision surface map",mat.name,error.message));
+      });
+    }
     function screenTargets(w,h){
       if(w===screenW&&h===screenH)return;screenW=w;screenH=h;depth?.destroy();msaa?.destroy();
       depth=device.createTexture({size:[w,h],sampleCount,format:"depth24plus",usage:T.RENDER_ATTACHMENT});
@@ -315,6 +365,7 @@ fn ggx(n:vec3f,v:vec3f,l:vec3f,rough:f32,f0:vec3f)->vec3f {
       // The LUT already contains the scaled diffuse sky and ground. Only its independent
       // solar disc and the scene lighting need gains; static probes approximate the incident light.
       uniforms.set([skyGain,sunGain,.8*skyGain+.2*sunGain,0],104);
+      uniforms.set([skyOn?params.skyBrightness:1,skyOn?params.sunBrightness:1,0,0],108);
       const refs=params.reflections;
       for(const [index,probe] of [refs?.tall,refs?.short].entries()){
         const active=probe?.center?.length===3&&uploadEnvironment(index+1,probe);uniforms[78+index]=active?1:0;
