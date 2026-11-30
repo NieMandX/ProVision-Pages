@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const {online,storageScope,readLocal}=window.ProVisionRuntime;
+  const {shared,cloudRoom,storageScope,readLocal}=window.ProVisionRuntime;
   const model = () => window.RAMENKI_MODEL;
   const viewer = () => window.RamenkiViewer;
   const room = () => window.ProVisionRoom;
@@ -77,7 +77,8 @@
   function accept(state) {
     if (!state || typeof state!=="object") return;
     if (!ui) {deferredState={...deferredState,...state};return;}
-    if(state.user) user=state.user;
+    if(state.reset){applied="";ui.name.value="";status("mat","");status("cam","");}
+    if(own(state,"user")) user=state.user;
     if (own(state,"materials") && state.materials) materials=state.materials;
     if (own(state,"assignments") && state.assignments) assignments=state.assignments;
     if (Array.isArray(state.cameras)) cameras=state.cameras;
@@ -88,7 +89,7 @@
     if(data.kind==="material") materials={...materials,[id]:{...materials[id],...data.patch}};
     if(data.kind==="assign") assignments={...assignments,[data.meshIndex]:id};
     if(data.kind==="camera-save") {
-      const item={id:data.id,name:data.name,pose:data.pose,author:online?(user||room()?.user):currentLocalAuthor(),createdAt:Date.now()};
+      const item={id:data.id,name:data.name,pose:data.pose,author:shared?(user||room()?.user):currentLocalAuthor(),createdAt:Date.now()};
       cameras=[...cameras.filter(c=>c.id!==item.id),item];
     }
     if(data.kind==="camera-delete") cameras=cameras.filter(c=>c.id!==data.id);
@@ -96,14 +97,15 @@
   }
   async function commit(data, area, message) {
     try {
-      if (!online) {
+      if (!shared) {
         const before=snapshot();
         applyAction(data);
         try { store(); } catch(error) {accept(before);throw error;}
       } else {
         const service=room();
         if (!service || !service.online || !service.action) throw new Error("Нет соединения с проектом.");
-        if (service.named && !service.named()) {
+        if(cloudRoom && !service.canEdit()){service.askName();throw new Error("Редактирование доступно приглашённым участникам.");}
+        if (!cloudRoom && service.named && !service.named()) {
           await service.askName?.();
           if(!service.named()) throw new Error("Для сохранения укажите имя.");
         }
@@ -207,7 +209,7 @@
   }
   function renderCameras() {
     if(!ui)return;
-    const author=online?(user?.id??room()?.user?.id):localAuthor.id;
+    const author=shared?(user?.id??room()?.user?.id):localAuthor.id;
     const key=JSON.stringify([author,cameras,viewer().getState().cameraControl]);
     if(key===savedListKey)return;
     savedListKey=key;ui.saved.replaceChildren();
@@ -239,6 +241,7 @@
   }
   function connectMaterial(el, property, read) {
     const preview=()=>{
+      if(!room().canEdit())return;
       const mat=selectedMaterial();if(!mat)return;
       const value=read();viewer().setMaterial(mat.id,{[property]:value});
       if(property==="color") ui.hex.textContent=value.toUpperCase();
@@ -247,6 +250,12 @@
     el.addEventListener("change",()=>{
       const mat=selectedMaterial();if(mat)commit({kind:"material",materialId:mat.id,patch:{[property]:read()}},"mat","Параметры материала сохранены.");
     });
+  }
+  function syncAccess(){
+    if(!ui || !cloudRoom)return;
+    const locked=!room().canEdit();
+    for(const input of [ui.color,ui.rough.input,ui.metal.input,ui.opacity.input,ui.assign,ui.name,ui.save])input.disabled=locked;
+    ui.matAccess.hidden=ui.camAccess.hidden=!locked;
   }
 
   function init() {
@@ -292,7 +301,13 @@
     const name=element("input","pv-ins-name");name.id="pv-camera-name";name.type="text";name.placeholder="Например, северный фасад";name.maxLength=120;name.required=true;
     field(form,"Название вида",name);const save=button("pv-save","Сохранить текущий вид","pv-ins-button pv-ins-primary");save.type="submit";
     form.append(save);library.append(form);const camStatus=statusField(library),saved=element("div","pv-ins-saved");library.append(saved);
-    ui={pbrPanel,cameraPanel,canvas,material,materialPicker,pickStatus,cancelPick,color,hex,rough,metal,opacity,mesh,assigned,pick,assign,matStatus,projection,fov,shift,camStatus,saved,name};
+    const accessLink=parent=>{
+      const b=button("","Доступ к редактированию");b.hidden=true;
+      b.addEventListener("click",()=>room().askName());parent.append(b);return b;
+    };
+    const matAccess=accessLink(style),camAccess=accessLink(library);
+    ui={pbrPanel,cameraPanel,canvas,material,materialPicker,pickStatus,cancelPick,color,hex,rough,metal,opacity,mesh,assigned,pick,assign,matStatus,projection,fov,shift,camStatus,saved,name,save,matAccess,camAccess};
+    syncAccess();
     material.addEventListener("change",()=>{if(picking)setPicking(null);updateMaterial();status("mat","");ui.pickStatus.textContent="";});
     materialPicker.addEventListener("click",()=>setPicking(picking==="material"?null:"material"));
     connectMaterial(color,"color",()=>color.value);connectMaterial(rough.input,"roughness",()=>Number(rough.input.value)/100);connectMaterial(metal.input,"metalness",()=>Number(metal.input.value)/100);
@@ -309,16 +324,17 @@
       save.disabled=true;
       const id=globalThis.crypto?.randomUUID?.()||"view-"+Date.now().toString(36)+Math.random().toString(36).slice(2,10);
       if(await commit({kind:"camera-save",id,name:title,pose},"cam","Вид сохранён."))name.value="";
-      save.disabled=false;
+      save.disabled=!room().canEdit();
     });
     name.addEventListener("input",()=>name.setCustomValidity(""));
-    if(!online) {
+    if(!shared) {
       try{const data=JSON.parse(readLocal(localKey,oldFileKey)||"null");if(data)accept(data);}catch(_){status("mat","Не удалось открыть сохранённые настройки.");}
       window.addEventListener("storage",e=>{if(e.key===localKey && e.newValue)try{accept(JSON.parse(e.newValue));}catch(_){}});
     }else if(deferredState)accept(deferredState);
     deferredState=null;restore();updateMaterial();updateAssigned();syncCamera();
   }
-  window.addEventListener("provision:state",e=>{if(online)accept(e.detail);});
+  window.addEventListener("provision:state",e=>{if(shared)accept(e.detail);});
+  window.addEventListener("provision:access",syncAccess);
   window.addEventListener("ramenki:ready",init);
   window.addEventListener("ramenki:change",syncCamera);
   if(document.readyState==="loading") document.addEventListener("DOMContentLoaded",init,{once:true});else init();

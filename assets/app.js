@@ -28,7 +28,10 @@
       tab(tabs[i].id);tabs[i].focus();
     };
   }
-  function tool(name){view.setTool(name);marks.setTool(name);stage.dataset.tool=name;
+  const editingTools=new Set(['draw','erase','measure','area','comment']);
+  function tool(name){
+    if(editingTools.has(name) && !window.ProVisionRoom.canEdit()){window.ProVisionRoom.askName();return;}
+    view.setTool(name);marks.setTool(name);stage.dataset.tool=name;
     for(const b of all('[data-tool].icon-btn'))b.setAttribute('aria-pressed',String(b.dataset.tool===name));
     const drawing=name==='draw',primary=el('nav-primary');
     if(primary){
@@ -38,6 +41,15 @@
     }
   }
   addEventListener('provision:tool', e=>tool(e.detail));
+  function updateAccess(){
+    const room=window.ProVisionRoom;
+    for(const button of all('button[data-tool]')){
+      if(editingTools.has(button.dataset.tool))button.disabled=!room.canEdit();
+    }
+    if(!room.canEdit() && editingTools.has(stage.dataset.tool))tool('orbit');
+  }
+  addEventListener('provision:access',updateAccess);
+  updateAccess();
   all('button[data-tool]').forEach(b=>b.onclick=()=>tool(b.dataset.tool));
   all('[data-mode]').forEach(b=>b.onclick=()=>view.setMode(b.dataset.mode));
   all('[data-group]').forEach(b=>b.onclick=()=>view.focus(b.dataset.group));

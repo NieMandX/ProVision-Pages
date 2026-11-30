@@ -6,7 +6,8 @@
   const release = new URL(script.src).searchParams.get('v');
   const isFile = location.protocol === 'file:';
   const isPages = /(^|\.)github\.io$/i.test(location.hostname);
-  const online = /^https?:$/.test(location.protocol) && !isPages && config.mode !== 'static';
+  const cloudRoom = !isFile && (isPages || config.mode === 'cloud');
+  const online = /^https?:$/.test(location.protocol) && !cloudRoom && config.mode !== 'static';
   const validId = id => /^[a-z0-9_-]{1,70}$/.test(id);
   const bundle = {id:config.project||'ramenki',name:config.projectName||'Раменки',sourceFile:config.sourceFile||'model.fbx'};
   const requested = new URLSearchParams(location.search).get('p') || bundle.id;
@@ -31,7 +32,7 @@
   if(config.roomUrl)try{
     const url=new URL(config.roomUrl);if(url.protocol==='https:'&&!url.username&&!url.password)roomURL=url.href;
   }catch{}
-  window.ProVisionRuntime=Object.freeze({online,isFile,bundle,id,baseURL:baseURL.href,projectURL,storageScope,readLocal,roomURL});
+  window.ProVisionRuntime=Object.freeze({online,cloudRoom,shared:online||cloudRoom,isFile,bundle,id,baseURL:baseURL.href,projectURL,storageScope,readLocal,roomURL});
   window.provisionProjectId=id;
   const scene=online?'api/project/'+id+'/scene.js':'assets/scene.js';
   function load(src) {
