@@ -63,7 +63,9 @@
     r.classList.add('metric-bg');text.classList.add('metric-text');r.setAttribute('height','22');r.setAttribute('y','-11');
     g.append(r,text,title);overlay.append(g); const obj={g,r,text,title};seen.set(id,obj);return obj;
   }
-  function scheduleOverlay(){if(!overlayFrame)overlayFrame=requestAnimationFrame(drawOverlay);}
+  function scheduleOverlay(){
+    if(!overlayFrame&&(records.length||seen.size||points.length||commentPoint))overlayFrame=requestAnimationFrame(drawOverlay);
+  }
   function drawOverlay(){
     overlayFrame=0;if(!view()?.getState().ready)return;
     const labels=records.filter(it=>it.type==='distance'||it.type==='area'||it.type==='comment').map(it=>{

@@ -14,11 +14,18 @@
   let timer=0;
   function notice(text){const box=el('notice');box.textContent=text;box.hidden=false;clearTimeout(timer);timer=setTimeout(()=>{box.hidden=true;},4500);}
   window.provisionNotice=notice;addEventListener('provision:notice',e=>notice(e.detail));
+  function notifyInspector(){
+    const tab=document.querySelector('.tabs [aria-selected="true"]');
+    window.dispatchEvent(new CustomEvent('provision:inspector',{detail:{
+      tab:tab?.id,open:el('inspector').classList.contains('open')
+    }}));
+  }
   function tab(id){
     for(const b of all('.tabs [role=tab]')){
       const active=b.id===id; b.setAttribute('aria-selected',String(active));b.tabIndex=active?0:-1;
       el(b.getAttribute('aria-controls')).hidden=!active;
     }
+    notifyInspector();
   }
   for(const b of all('.tabs [role=tab]')){
     b.onclick=()=>tab(b.id);
@@ -61,6 +68,7 @@
   const qualityNames={low:'экономичное',medium:'среднее',high:'высокое'};
   rendererSelect.onchange=()=>view.setBackend(rendererSelect.value);
   qualitySelect.onchange=()=>view.setQuality(qualitySelect.value);
+  el('shadow-quality').onchange=e=>view.setShadowQuality(e.target.value);
   const skyEnabled=el('sky-enabled'), skyFields=el('sky-parameters');
   const skyControls=[
     ['sky-brightness','skyBrightness','%',100,true], ['sun-brightness','sunBrightness','%',100,true],
@@ -72,29 +80,33 @@
     el('value-'+id).value=text;
     input.setAttribute('aria-valuetext',text);
   }
-  function syncSky(settings) {
+  function syncSky(settings,hdr={}) {
     if(!settings)return;
     skyEnabled.checked=settings.enabled;
-    skyFields.disabled=!settings.enabled;
+    skyFields.disabled=!settings.enabled&&!hdr.enabled;
+    const hint=el('sky-hdri-hint');
+    hint.hidden=!hdr.enabled;
+    if(hdr.enabled)hint.textContent=hdr.hasSun?'Направление солнца задаёт поворот HDRI.':'В этой HDRI нет отдельного солнца. Освещение меняется регулятором «Яркость неба».';
     for(const [id,key,unit,scale=1] of skyControls){
       const input=el(id);
+      input.disabled=!!hdr.enabled && key!=='skyBrightness' && !(key==='sunBrightness'&&hdr.hasSun);
       if(document.activeElement!==input)input.value=Number.isFinite(settings[key])?settings[key]*scale:input.defaultValue;
       skyReadout(id,unit);
     }
   }
   if(skyEnabled&&typeof view.setSky==='function'){
-    skyEnabled.onchange=()=>{skyFields.disabled=!skyEnabled.checked;view.setSky({enabled:skyEnabled.checked});};
+    skyEnabled.onchange=()=>view.setSky({enabled:skyEnabled.checked});
     for(const [id,key,unit,scale=1,live=false] of skyControls){
       const input=el(id);
       const apply=()=>view.setSky({[key]:Number(input.value)/scale});
       input.oninput=()=>{skyReadout(id,unit);if(live)apply();};
       input.onchange=apply;
     }
-    syncSky(view.getState().sky);
   }
   function graphics(s){
     rendererSelect.disabled=typeof view.setBackend!=='function';qualitySelect.disabled=typeof view.setQuality!=='function';
     rendererSelect.value=s.backendPreference||'auto';qualitySelect.value=s.quality||'auto';
+    el('shadow-quality').value=s.shadowQuality||'auto';
     const active=rendererNames[s.backend], level=qualityNames[s.qualityEffective];
     const line=[active,level&&('Качество — '+level)].filter(Boolean).join(' · ');
     const status=el('render-status'),reason=el('render-reason');
@@ -104,43 +116,73 @@
   el('labels-toggle').onchange=()=>update(view.getState());
   const presetMenu=el('preset-menu'),presetButton=el('preset-button');
   const hasGlazingView=window.ProVisionReflections?.sourceHash && window.ProVisionReflections.sourceHash===window.RAMENKI_MODEL?.metadata?.sourceSHA256;
-  if(hasGlazingView){
+  const builtInViews=[];
+  if(hasGlazingView)builtInViews.push(['glazing','Остекление башен']);
+  if(seed&&window.ProVisionRoad5Interiors)builtInViews.push(['road5','Шоссе после дождя']);
+  for(const [id,title] of builtInViews){
     const option=presetMenu.querySelector('[data-preset="front"]').cloneNode(true);
-    option.dataset.preset='glazing';
-    option.firstChild.textContent='Остекление башен';
+    option.dataset.preset=id;
+    option.firstChild.textContent=title;
     option.setAttribute('aria-checked','false');
     presetMenu.append(option);
-    if(new URLSearchParams(location.search).get('view')==='glazing'){
-      if(view.getState().ready)view.setPreset('glazing');
-      else addEventListener('ramenki:ready',()=>view.setPreset('glazing'),{once:true});
-    }
   }
   const presetNames=Object.fromEntries(all('[data-preset]').map(b=>[b.dataset.preset,b.textContent.trim()]));
   function menu(open){presetMenu.hidden=!open;presetButton.setAttribute('aria-expanded',String(open));}
   presetButton.onclick=()=>menu(presetMenu.hidden);
-  all('[data-preset]').forEach(b=>b.onclick=()=>{view.setPreset(b.dataset.preset);menu(false);});
+  all('[data-preset]').forEach(b=>b.onclick=()=>{
+    const preset=b.dataset.preset;
+    if(view.getState().cameraControl){
+      view.setPreset(preset);
+      if(seed&&location.protocol!=='file:'){
+        const url=new URL(location.href);url.searchParams.set('view',preset);history.replaceState(null,'',url);
+      }
+    }
+    menu(false);
+  });
   document.addEventListener('pointerdown',e=>{if(!e.target.closest('.view-switch'))menu(false);});
-  function panel(open){el('inspector').classList.toggle('open',open);el('inspector-toggle').setAttribute('aria-expanded',String(open));}
+  function panel(open){
+    el('inspector').classList.toggle('open',open);
+    el('inspector-toggle').setAttribute('aria-expanded',String(open));
+    notifyInspector();
+  }
   el('inspector-toggle').onclick=()=>panel(!el('inspector').classList.contains('open'));
   el('close-inspector').onclick=()=>panel(false);
   el('fullscreen').onclick=async()=>{try{if(document.fullscreenElement)await document.exitFullscreen();else await document.documentElement.requestFullscreen();}catch{notice('Браузер не разрешил полноэкранный режим.');}};
   document.addEventListener('fullscreenchange',()=>{const b=el('fullscreen'),on=!!document.fullscreenElement;b.title=on?'Выйти из полного экрана':'На весь экран';b.setAttribute('aria-label',b.title);b.querySelector('use').setAttribute('href',on?'#i-exitfull':'#i-fullscreen');});
+  const modeButtons=all('[data-mode]'),groupButtons=all('[data-group]'),presetButtons=all('[data-preset]'),anchorLabels=all('[data-anchor]');
+  let seenRoad5=false,previousLabels=true,lastDisplay={};
   function update(s){
-    graphics(s);
-    el('stage-state').hidden=!!s.ready;if(s.error)el('stage-state').textContent=s.error;
-    el('zoom-value').textContent=Math.round(s.zoom*100)+'%';
-    el('preset-label').textContent=presetNames[s.preset]||({focus:'Фрагмент',fit:'Вся модель',custom:'Свободный вид'}[s.preset]||'Обзор');
-    el('compass-axes').setAttribute('transform','rotate('+(-s.azimuth)+' 31 31)');
-    for(const b of all('[data-mode]'))b.setAttribute('aria-pressed',String(s.mode===b.dataset.mode));
-    for(const b of all('[data-group]'))b.setAttribute('aria-pressed',String(s.selected===b.dataset.group));
-    for(const b of all('[data-preset]'))b.setAttribute('aria-checked',String(s.preset===b.dataset.preset));
-    el('show-whole').hidden=!s.selected;el('grid-toggle').checked=!!s.grid;
-    for(const lab of all('[data-anchor]')){
+    if(!!s.road5!==seenRoad5){
+      const toggle=el('labels-toggle');
+      if(s.road5){previousLabels=toggle.checked;toggle.checked=false;}else toggle.checked=previousLabels;
+      seenRoad5=!!s.road5;
+    }
+    if(skyEnabled&&(s.sky?.enabled!==lastDisplay.sky?.enabled||s.hdri?.enabled!==lastDisplay.hdri?.enabled||
+       s.hdri?.hasSun!==lastDisplay.hdri?.hasSun||skyControls.some(([,key])=>s.sky?.[key]!==lastDisplay.sky?.[key])))
+      syncSky(s.sky,s.hdri);
+    if(s.backend!==lastDisplay.backend||s.backendPreference!==lastDisplay.backendPreference||s.backendReason!==lastDisplay.backendReason||
+       s.quality!==lastDisplay.quality||s.qualityEffective!==lastDisplay.qualityEffective||s.shadowQuality!==lastDisplay.shadowQuality)graphics(s);
+    if(s.ready!==lastDisplay.ready)el('stage-state').hidden=!!s.ready;
+    if(s.error&&s.error!==lastDisplay.error)el('stage-state').textContent=s.error;
+    if(Math.round(s.zoom*100)!==Math.round(lastDisplay.zoom*100))el('zoom-value').textContent=Math.round(s.zoom*100)+'%';
+    if(s.azimuth!==lastDisplay.azimuth)el('compass-axes').setAttribute('transform','rotate('+(-s.azimuth)+' 31 31)');
+    if(s.mode!==lastDisplay.mode)for(const b of modeButtons)b.setAttribute('aria-pressed',String(s.mode===b.dataset.mode));
+    if(s.selected!==lastDisplay.selected){
+      for(const b of groupButtons)b.setAttribute('aria-pressed',String(s.selected===b.dataset.group));
+      el('show-whole').hidden=!s.selected;
+    }
+    if(s.preset!==lastDisplay.preset){
+      el('preset-label').textContent=presetNames[s.preset]||({focus:'Фрагмент',fit:'Вся модель',custom:'Свободный вид'}[s.preset]||'Обзор');
+      for(const b of presetButtons)b.setAttribute('aria-checked',String(s.preset===b.dataset.preset));
+    }
+    if(s.grid!==lastDisplay.grid)el('grid-toggle').checked=!!s.grid;
+    for(const lab of anchorLabels){
       const pos=s.anchors[lab.dataset.anchor];
       const visible=!!(seed&&pos?.visible&&el('labels-toggle').checked);
       lab.style.display=visible?'block':'none';
       if(visible){lab.style.left=pos.x+'px';lab.style.top=pos.y+'px';}
     }
+    lastDisplay=s;
   }
   if(!seed){
     el('model-canvas').setAttribute('aria-label','Трёхмерная модель проекта');

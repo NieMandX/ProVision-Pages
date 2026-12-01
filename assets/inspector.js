@@ -10,7 +10,7 @@
   const own = (object,key) => Object.prototype.hasOwnProperty.call(object,key);
   let materials = {}, assignments = {}, cameras = [], user = null, applied = "";
   let ui = null, localKey = "", picking = null, previousTool = null, pickPointer = null, savedListKey = "";
-  let returnToDrawer = false;
+  let returnToDrawer = false, editor = null;
   const pickContacts = new Set();
   let deferredState = null;
   const localAuthor = {id:"local",name:"На этом устройстве"};
@@ -128,11 +128,12 @@
     ui.color.value=hex;ui.hex.textContent=hex.toUpperCase();
     ui.rough.update(Math.round(m.roughness*100));ui.metal.update(Math.round(m.metalness*100));
     ui.opacity.update(Math.round(m.opacity*100));
+    editor?.select(m.id);
   }
   function updateAssigned() {
     if(!ui) return;
     const index=Number(ui.mesh.value), mesh=model().meshes[index];
-    const id=assignments[index] ?? mesh?.material;
+    const id=viewer().getAssignedMaterialId(index) ?? mesh?.material;
     const name=viewer().getMaterials().find(m=>String(m.id)===String(id))?.name;
     ui.assigned.textContent=name?"Назначен: "+name:"";
   }
@@ -182,7 +183,8 @@
       const hit=viewer().hitTest(e.clientX-rect.left,e.clientY-rect.top);
       const material=hit && viewer().getMaterials().find(m=>String(m.id)===String(hit.materialId));
       if(hit?.meshIndex==null || (mode==="material" && !material)){
-        if(mode==="material")ui.pickStatus.textContent="Здесь нет материала. Нажмите на поверхность модели.";
+        if(mode==="light"||mode==="light-aim")editor?.missLight();
+        else if(mode==="material")ui.pickStatus.textContent="Здесь нет материала. Нажмите на поверхность модели.";
         else status("mat","Здесь нет поверхности объекта.");
         return;
       }
@@ -190,6 +192,7 @@
       setTimeout(()=>{
         if(picking!==mode || viewer().getState().tool!=="material-picker")return;
         setPicking(null);
+        if(mode==="light"||mode==="light-aim"){editor?.placeLight(hit,mode);return;}
         ui.mesh.value=String(hit.meshIndex);updateAssigned();
         if(mode==="material"){
           ui.material.value=String(material.id);updateMaterial();
@@ -204,7 +207,13 @@
     document.addEventListener("keydown",e=>{
       if(picking&&e.key==="Escape"){setPicking(null);e.preventDefault();e.stopImmediatePropagation();}
     },true);
-    new MutationObserver(()=>{if(ui.pbrPanel.hidden&&picking)setPicking(null,false);}).observe(ui.pbrPanel,{attributes:true,attributeFilter:["hidden"]});
+    const lightPanel=document.getElementById("light-panel");
+    const tabObserver=new MutationObserver(()=>{
+      if(!picking)return;
+      const owner=picking==="light"||picking==="light-aim"?lightPanel:ui.pbrPanel;
+      if(owner?.hidden)setPicking(null,false);
+    });
+    for(const panel of [ui.pbrPanel,lightPanel])if(panel)tabObserver.observe(panel,{attributes:true,attributeFilter:["hidden"]});
     new MutationObserver(()=>{if(picking&&viewer().getState().tool!=="material-picker")setPicking(null,false);}).observe(canvas,{attributes:true,attributeFilter:["data-tool"]});
   }
   function renderCameras() {
@@ -231,9 +240,12 @@
       ui.saved.append(row);
     }
   }
-  function syncCamera() {
+  let lastOptics=null;
+  function syncCamera(event) {
     if(!ui)return;
-    const state=viewer().getState(),locked=state.cameraControl===false;
+    const state=event?.type==="ramenki:change"?event.detail:viewer().getState(),locked=state.cameraControl===false;
+    if(lastOptics&&state.projection===lastOptics.projection&&state.fov===lastOptics.fov&&state.shift===lastOptics.shift&&state.cameraControl===lastOptics.cameraControl)return;
+    lastOptics=state;
     ui.projection.value=state.projection;ui.projection.disabled=locked;
     ui.fov.update(state.fov);ui.fov.input.disabled=locked||state.projection==="orthographic";
     ui.shift.update(Math.round(state.shift*100));ui.shift.input.disabled=locked;
@@ -248,10 +260,13 @@
     };
     el.addEventListener("input",preview);
     el.addEventListener("change",()=>{
-      const mat=selectedMaterial();if(mat)commit({kind:"material",materialId:mat.id,patch:{[property]:read()}},"mat","Параметры материала сохранены.");
+      const mat=selectedMaterial();if(!mat)return;
+      if(mat.custom)editor.patchMaterial(mat.id,{[property]:read()});
+      else commit({kind:"material",materialId:mat.id,patch:{[property]:read()}},"mat","Параметры материала сохранены.");
     });
   }
   function syncAccess(){
+    editor?.syncAccess();
     if(!ui || !cloudRoom)return;
     const locked=!room().canEdit();
     for(const input of [ui.color,ui.rough.input,ui.metal.input,ui.opacity.input,ui.assign,ui.name,ui.save])input.disabled=locked;
@@ -313,7 +328,11 @@
     connectMaterial(color,"color",()=>color.value);connectMaterial(rough.input,"roughness",()=>Number(rough.input.value)/100);connectMaterial(metal.input,"metalness",()=>Number(metal.input.value)/100);
     connectMaterial(opacity.input,"opacity",()=>Number(opacity.input.value)/100);
     mesh.addEventListener("change",updateAssigned);pick.addEventListener("click",()=>setPicking(picking==="object"?null:"object"));configurePicking();
-    assign.addEventListener("click",()=>{const mat=selectedMaterial();if(mat)commit({kind:"assign",meshIndex:Number(mesh.value),materialId:mat.id},"mat","Материал назначен.");});
+    assign.addEventListener("click",()=>{
+      const mat=selectedMaterial(),index=Number(mesh.value);if(!mat)return;
+      if(mat.custom||editor?.hasAssignment(index))editor.assign(index,mat.id);
+      else commit({kind:"assign",meshIndex:index,materialId:mat.id},"mat","Материал назначен.");
+    });
     projection.addEventListener("change",()=>{viewer().setProjection(projection.value);syncCamera();});
     fov.input.addEventListener("input",()=>viewer().setFov(Number(fov.input.value)));
     shift.input.addEventListener("input",()=>viewer().setShift(Number(shift.input.value)/100));
@@ -332,6 +351,12 @@
       window.addEventListener("storage",e=>{if(e.key===localKey && e.newValue)try{accept(JSON.parse(e.newValue));}catch(_){}});
     }else if(deferredState)accept(deferredState);
     deferredState=null;restore();updateMaterial();updateAssigned();syncCamera();
+    editor=window.ProVisionPBREditor.attach({ui,style,setPicking,refresh(wanted){
+      const selected=String(wanted??material.value),catalog=viewer().getMaterials();
+      material.replaceChildren(...catalog.map(m=>new Option(m.name,String(m.id))));
+      if(catalog.some(m=>String(m.id)===selected))material.value=selected;
+      updateAssigned();updateMaterial();
+    }});
   }
   window.addEventListener("provision:state",e=>{if(shared)accept(e.detail);});
   window.addEventListener("provision:access",syncAccess);
