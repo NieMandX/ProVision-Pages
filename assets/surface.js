@@ -17,6 +17,99 @@
   }
   const minus = (a, b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]];
   const vertex = (positions, i) => [positions[i*3], positions[i*3+1], positions[i*3+2]];
+
+  function sameVertex(p,a,q,b) {
+    return p[a]===q[b] && p[a+1]===q[b+1] && p[a+2]===q[b+2];
+  }
+  // Return winding relative to an exactly coincident triangle, independent of its first corner.
+  function matchingWinding(p,a,b,c,q,d,e,f) {
+    if (!sameVertex(p,a,q,d)) {
+      if (sameVertex(p,a,q,e)) { const first=d; d=e; e=f; f=first; }
+      else if (sameVertex(p,a,q,f)) { const first=d; d=f; f=e; e=first; }
+      else return 0;
+    }
+    if (sameVertex(p,b,q,e) && sameVertex(p,c,q,f)) return 1;
+    return sameVertex(p,b,q,f) && sameVertex(p,c,q,e) ? -1 : 0;
+  }
+  function hasTriangleArea(p,a,b,c) {
+    const ux=p[b]-p[a], uy=p[b+1]-p[a+1], uz=p[b+2]-p[a+2];
+    const vx=p[c]-p[a], vy=p[c+1]-p[a+1], vz=p[c+2]-p[a+2];
+    const x=uy*vz-uz*vy, y=uz*vx-ux*vz, z=ux*vy-uy*vx;
+    return Number.isFinite(x+y+z) && (x!==0 || y!==0 || z!==0);
+  }
+  function hashVertices(positions,hashes) {
+    const floats=positions instanceof Float32Array ? positions : Float32Array.from(positions);
+    const words=new Uint32Array(floats.buffer,floats.byteOffset,floats.length);
+    for (let i=0, j=0; i<words.length; i+=3,j++) {
+      // +0 and -0 have different float bit patterns but compare equal geometrically.
+      const x=words[i]<<1 ? words[i] : 0, y=words[i+1]<<1 ? words[i+1] : 0, z=words[i+2]<<1 ? words[i+2] : 0;
+      let h=Math.imul(Math.imul(x^2166136261,16777619)^y,16777619)^z;
+      h=Math.imul(h^(h>>>16),0x85ebca6b); hashes[j]=h^(h>>>13);
+    }
+  }
+  function classifyCoincidentFaces(meshes) {
+    const starts=new Uint32Array(meshes.length+1);
+    let maxVertices=0;
+    for (let i=0;i<meshes.length;i++) {
+      const mesh=meshes[i];
+      maxVertices=Math.max(maxVertices,mesh.positions.length/3);
+      starts[i+1]=starts[i]+mesh.indices.length/3;
+      if (mesh.pairedFaces) { delete mesh.pairedFaces; delete mesh.pairedIndexStart; delete mesh.renderIndices; }
+    }
+    const total=starts[meshes.length];if (!total) return;
+    const buckets=new Uint32Array(2**Math.ceil(Math.log2(total)));
+    const mask=buckets.length-1, link=new Uint32Array(total), paired=new Uint32Array(Math.ceil(total/32));
+    const MeshId=meshes.length<=256 ? Uint8Array : meshes.length<=65536 ? Uint16Array : Uint32Array;
+    const owner=new MeshId(total);
+    const hashes=new Uint32Array(maxVertices);
+    const duplicate=0x80000000;
+    for (let m=0;m<meshes.length;m++) {
+      const {positions:p,indices:idx}=meshes[m];
+      hashVertices(p,hashes);
+      owner.fill(m,starts[m],starts[m+1]);
+      for (let i=0,face=starts[m];i<idx.length;i+=3,face++) {
+        const a=idx[i], b=idx[i+1], c=idx[i+2];
+        const bucket=(hashes[a]+hashes[b]+hashes[c])&mask;
+        // Only representatives appear in the collision chain. Duplicates point back to their
+        // representative so an opposite face found much later also marks every prior copy.
+        let candidate=buckets[bucket];
+        while (candidate) {
+          const ref=candidate-1, meshId=owner[ref], other=meshes[meshId], at=(ref-starts[meshId])*3;
+          const ids=other.indices;
+          const sign=matchingWinding(p,a*3,b*3,c*3,other.positions,ids[at]*3,ids[at+1]*3,ids[at+2]*3);
+          if (sign) {
+            link[face]=duplicate|ref;
+            if (sign<0 && hasTriangleArea(p,a*3,b*3,c*3)) paired[ref>>>5]|=1<<(ref&31);
+            break;
+          }
+          candidate=link[ref];
+        }
+        if (!candidate) { link[face]=buckets[bucket];buckets[bucket]=face+1; }
+      }
+    }
+    for (let m=0;m<meshes.length;m++) {
+      const mesh=meshes[m], idx=mesh.indices, count=idx.length/3;
+      let marked=0;
+      for (let t=0;t<count;t++) {
+        const face=starts[m]+t, ref=link[face]&duplicate ? link[face]&0x7fffffff : face;
+        if (!(paired[ref>>>5] & (1<<(ref&31)))) continue;
+        if (!marked) mesh.pairedFaces=new Uint8Array(count);
+        mesh.pairedFaces[t]=1;marked++;
+      }
+      if (!marked) continue;
+      const split=(count-marked)*3;mesh.pairedIndexStart=split;
+      if (!split) { mesh.renderIndices=idx;continue; }
+      const ordered=new idx.constructor(idx.length);
+      let ordinary=0,backToBack=split;
+      for (let t=0;t<count;t++) {
+        let to;
+        if (mesh.pairedFaces[t]) { to=backToBack;backToBack+=3; }
+        else { to=ordinary;ordinary+=3; }
+        const from=t*3;ordered[to]=idx[from];ordered[to+1]=idx[from+1];ordered[to+2]=idx[from+2];
+      }
+      mesh.renderIndices=ordered;
+    }
+  }
   function inPlane(vector, normal) {
     const along=dot(vector,normal);
     return vector.map((v,i)=>v-normal[i]*along);
@@ -209,7 +302,7 @@
           const cx = p[i2] - ax, cy = p[i2 + 1] - ay, cz = p[i2 + 2] - az;
           const hx = d[1] * cz - d[2] * cy, hy = d[2] * cx - d[0] * cz, hz = d[0] * cy - d[1] * cx;
           const det = bx * hx + by * hy + bz * hz;
-          if (Math.abs(det) < 1e-12) continue;
+          if (Math.abs(det) < 1e-12 || (m.pairedFaces?.[t] && det<0)) continue;
           const sx = origin[0] - ax, sy = origin[1] - ay, sz = origin[2] - az;
           const u = (sx * hx + sy * hy + sz * hz) / det;
           if (u < -1e-9 || u > 1 + 1e-9) continue;
@@ -302,5 +395,66 @@
     }
     return new Float32Array(vertices);
   }
-  window.RamenkiSurface = {create,strokeGeometry,projectLine};
+  // Extract the six inward-facing homogeneous clip planes once per view.
+  function clipPlanes(matrix,out=new Float64Array(24)){
+    let offset=0;
+    for(let axis=0;axis<3;axis++)for(let sign=-1;sign<=1;sign+=2){
+      for(let j=0;j<4;j++)out[offset++]=matrix[4*j+3]+sign*matrix[4*j+axis];
+    }
+    return out;
+  }
+  function intersectsFrustum(box,planes){
+    if(!box)return true;
+    for(let i=0;i<24;i+=4){
+      const x=planes[i],y=planes[i+1],z=planes[i+2],d=planes[i+3];
+      const px=x*(x<0?box.min[0]:box.max[0]);
+      const py=y*(y<0?box.min[1]:box.max[1]);
+      const pz=z*(z<0?box.min[2]:box.max[2]);
+      const margin=1e-6*(1+Math.abs(d)+Math.abs(px)+Math.abs(py)+Math.abs(pz));
+      if(px+py+pz+d < -margin)return false;
+    }
+    return true;
+  }
+  // A closed glass shell absorbs on entry. An open sheet also needs an entry
+  // when seen from behind. Compute that subset only for glass with absorption.
+  const glassBacks=new WeakMap();
+  function volumeBackFaces(mesh){
+    if(glassBacks.has(mesh))return glassBacks.get(mesh);
+    const {positions:p,indices:ix}=mesh,vertexCount=p.length/3,faceCount=ix.length/3;
+    const welded=new Uint32Array(vertexCount),vertices=new Map(),edges=new Map();
+    const parent=Int32Array.from({length:faceCount},(_,i)=>i);
+    function root(face){
+      while(face!==parent[face]){parent[face]=parent[parent[face]];face=parent[face];}
+      return face;
+    }
+    for(let i=0;i<vertexCount;i++){
+      const key=p[3*i]+','+p[3*i+1]+','+p[3*i+2];
+      let id=vertices.get(key);
+      if(id===undefined){id=i;vertices.set(key,i);}
+      welded[i]=id;
+    }
+    for(let f=0;f<faceCount;f++){
+      for(let j=0;j<3;j++){
+        const a=welded[ix[3*f+j]],b=welded[ix[3*f+(j+1)%3]];
+        if(a===b)continue;
+        const key=Math.min(a,b)*vertexCount+Math.max(a,b);
+        const first=edges.get(key);
+        if(first===undefined){edges.set(key,f);continue;}
+        const owner=first>=0?first:~first;
+        parent[root(f)]=root(owner);edges.set(key,~owner);
+      }
+    }
+    const open=new Set();
+    for(const face of edges.values())if(face>=0)open.add(root(face));
+    const include=f=>!mesh.pairedFaces?.[f]&&open.has(root(f));
+    let count=0;for(let f=0;f<faceCount;f++)if(include(f))count+=3;
+    let back=null;
+    if(count===ix.length)back=ix;
+    else if(count){
+      back=new Uint32Array(count);
+      for(let f=0,j=0;f<faceCount;f++)if(include(f)){back[j++]=ix[3*f];back[j++]=ix[3*f+1];back[j++]=ix[3*f+2];}
+    }
+    glassBacks.set(mesh,back);return back;
+  }
+  window.RamenkiSurface = {create,strokeGeometry,projectLine,clipPlanes,intersectsFrustum,classifyCoincidentFaces,volumeBackFaces};
 })();

@@ -35,9 +35,10 @@
   window.ProVisionRuntime=Object.freeze({online,cloudRoom,shared:online||cloudRoom,isFile,bundle,id,baseURL:baseURL.href,projectURL,storageScope,readLocal,roomURL});
   window.provisionProjectId=id;
   const scene=online?'api/project/'+id+'/scene.js':'assets/scene.js';
-  function load(src) {
+  function load(src,ordered=false) {
     return new Promise((resolve,reject) => {
       const script = document.createElement('script');
+      if(ordered)script.async=false;
       const url=new URL(src,baseURL);
       if(release && src.startsWith('assets/'))url.searchParams.set('v',release);
       script.src=url.href;
@@ -46,28 +47,37 @@
       document.head.append(script);
     });
   }
-  async function start() {
-    if(!validId(bundle.id)||!validId(requested))throw new Error('Некорректная ссылка на проект.');
-    if(!online&&requested!==bundle.id)throw new Error('В этой версии доступен проект «'+bundle.name+'».');
+  async function loadProject() {
     await load(scene);
     const parts=window.ProVisionModelParts;
     if(parts){
-      await Promise.all(parts.files.map(load));
+      await Promise.all(parts.files.map(src=>load(src)));
       await parts.finish();
     }
-    await load('assets/hosek-rgb-data.js');
     const ramenkiHash='4568d3380db1d88df495d621df3dcae1904ceee9161e4a2c5551279652fdb901';
-    const lighting=[load('assets/sky.js')];
+    const lighting=[];
     const meta=window.RAMENKI_MODEL?.metadata;
     if(meta?.sourceSHA256==='4badb3d999cd0206196f08617804687755f75216c6a9e1d55b7b1326e9189101'){
       lighting.push(load('assets/ramenki-ambient.js').catch(()=>{}));
+      if(id==='ramenki'){
+        // A file:// JPEG has an opaque origin in Chrome and cannot be uploaded to a GPU.
+        if(isFile)await load('assets/ramenki-road5-offline.js');
+        lighting.push(load('assets/ramenki-road5-interiors.js'));
+      }
     }
     if(meta?.reflectionProbes || meta?.sourceSHA256===ramenkiHash){
       lighting.push(load('assets/reflection-probes.js').catch(()=>{}));
     }
     await Promise.all(lighting);
-    await Promise.all([load('assets/surface.js'), load('assets/measure-math.js'), load('assets/webgpu.js').catch(()=>{})]);
-    for (const name of ['viewer','room','markup','inspector','app']) await load('assets/'+name+'.js');
+  }
+  async function start() {
+    if(!validId(bundle.id)||!validId(requested))throw new Error('Некорректная ссылка на проект.');
+    if(!online&&requested!==bundle.id)throw new Error('В этой версии доступен проект «'+bundle.name+'».');
+    await Promise.all([loadProject(), load('assets/hosek-rgb-data.js'), load('assets/sky.js'), load('assets/hdri.js'), load('assets/atmosphere.js'),
+      load('assets/surface.js'), load('assets/measure-math.js'), load('assets/webgpu.js').catch(()=>{})]);
+    // Fetch the UI in parallel. Classic scripts with async=false execute in attachment order.
+    const modules=['viewer','room','pbr-store','markup','light-gizmo','pbr-editor','inspector','app'];
+    await Promise.all(modules.map(name=>load('assets/'+name+'.js',true)));
     window.ProVisionRoom.start();
   }
   start().catch(error => {
