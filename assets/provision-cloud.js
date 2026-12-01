@@ -186,6 +186,19 @@
 
   window.ProVisionCloud = Object.freeze({
     configured, start, signIn, signOut, getUser: () => user,
+    pbr: (project, op, since) => rpc('provision_pbr', {p_project: project, p_op: op, p_since: since}),
+    async putPbrAsset(project, id, file) {
+      if (!user) throw report('Войдите через Google.',401);
+      const {error} = await (await getClient()).storage.from('provision-pbr')
+        .upload(project + '/' + id, file, {contentType:file.type, upsert:false});
+      if (error) throw report(error.message,error.statusCode || 500);
+    },
+    async getPbrAsset(project, id) {
+      if (!user) throw report('Войдите через Google.',401);
+      const {data,error} = await (await getClient()).storage.from('provision-pbr').download(project + '/' + id);
+      if (error) throw report(error.message,error.statusCode || 500);
+      return data;
+    },
     access: project => rpc('provision_access', { p_project: project }),
     members: (project, action='list', email=null) => rpc('provision_members', {
       p_project: project, p_action: action, p_email: email
